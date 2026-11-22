@@ -200,8 +200,14 @@ def config_for(cfg: Config, riot_id: str, *, region: str | None = None) -> Confi
 
 
 def _read_only(path: Path) -> sqlite3.Connection:
+    """One account's database, plus the shared Twitch cache, read-only.
+
+    The page joins encounters to the channel and the broadcast they name, and
+    both of those now live once per machine rather than once per account.
+    """
     conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    db.attach_shared(conn, path, read_only=True)
     return conn
 
 
@@ -352,8 +358,8 @@ SELECT e.match_id, e.riot_id, e.channel_login, e.vod_id, e.verdict,
        o.shift_s, o.method
 FROM encounter e
 JOIN match m      ON m.id = e.match_id
-JOIN twitch_vod v ON v.id = e.vod_id
-LEFT JOIN twitch_channel c ON c.id = e.channel_id
+JOIN shared.twitch_vod v ON v.id = e.vod_id
+LEFT JOIN shared.twitch_channel c ON c.id = e.channel_id
 LEFT JOIN highlight h  ON h.match_id = e.match_id
 LEFT JOIN match_vod_offset o
        ON o.match_id = e.match_id AND o.vod_id = e.vod_id

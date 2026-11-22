@@ -29,12 +29,61 @@ def to_epoch(stamp: str | None) -> int | None:
     return int(parsed.timestamp())
 
 
+# What this machine knows about Twitch rather than about one person's
+# matches. See schema_shared.sql for why it is not per account.
+SHARED_NAME = "twitch.db"
+SHARED_TABLES = ("twitch_channel", "twitch_no_archive", "twitch_vod", "alias")
+_SHARED_SCHEMA_PATH = Path(__file__).resolve().parent / "schema_shared.sql"
+
+
+def shared_path(db_path: Path) -> Path:
+    """Where the Twitch cache lives for an account database at `db_path`.
+
+    Beside it, so every account on one machine - and every account on the
+    deployed box - shares one copy.
+    """
+    return db_path.parent / SHARED_NAME
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # Several accounts share the Twitch cache, and on the deployed box a scan
+    # and the page it is being watched on are different connections. A writer
+    # waits its turn rather than failing.
+    conn.execute("PRAGMA busy_timeout = 10000")
+    attach_shared(conn, db_path)
     return conn
+
+
+def attach_shared(conn: sqlite3.Connection, db_path: Path, *,
+                  read_only: bool = False) -> None:
+    """Make the shared Twitch cache available to this connection as `shared`.
+
+    Everything about a channel, a broadcast or a Riot ID is one fact about
+    Twitch, not a fact about whose match it turned up in, so it is held once
+    for the machine. Attaching rather than copying is what makes a scan of a
+    new Riot ID start with everything the others have already learned.
+    """
+    shared = shared_path(db_path)
+    if read_only:
+        if not shared.exists():
+            # Nothing to attach yet and a read-only attach would fail. An
+            # empty in-memory stand-in keeps every query valid; it simply
+            # answers nothing, which is also the truth.
+            conn.execute("ATTACH DATABASE ':memory:' AS shared")
+            conn.executescript(_shared_schema())
+            return
+        conn.execute("ATTACH DATABASE ? AS shared",
+                     (f"file:{shared.as_posix()}?mode=ro",))
+        return
+    conn.execute("ATTACH DATABASE ? AS shared", (str(shared),))
+
+
+def _shared_schema() -> str:
+    return _SHARED_SCHEMA_PATH.read_text(encoding="utf-8")
 
 
 # Columns added after a table first shipped. CREATE TABLE IF NOT EXISTS will not
@@ -77,6 +126,16 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
 def init_schema(conn: sqlite3.Connection) -> None:
     """Apply schema.sql, then any later column additions. Idempotent."""
     conn.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    conn.executescript(
+        "\n".join(
+            line.replace("CREATE TABLE IF NOT EXISTS ",
+                         "CREATE TABLE IF NOT EXISTS shared.")
+                .replace("CREATE INDEX IF NOT EXISTS ",
+                         "CREATE INDEX IF NOT EXISTS shared.")
+            for line in _shared_schema().splitlines()
+        )
+    )
+    _adopt_local_twitch_rows(conn)
     _apply_column_additions(conn)
     row = conn.execute("SELECT version FROM schema_version").fetchone()
     if row is None:
@@ -86,11 +145,58 @@ def init_schema(conn: sqlite3.Connection) -> None:
 
 def _apply_column_additions(conn: sqlite3.Connection) -> None:
     for table, column, decl in _ADDED_COLUMNS:
-        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        existing = {r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})")}
+        if not existing:
+            # The table has moved to the shared cache, which is created whole
+            # and needs no additions. A database written before the move
+            # still carries its own copy, and that one is only read from.
+            continue
         if column not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            conn.execute(f"ALTER TABLE main.{table} ADD COLUMN {column} {decl}")
             if (table, column) == ("match", "resolve_finished"):
                 _backfill_finished(conn)
+
+
+def _adopt_local_twitch_rows(conn: sqlite3.Connection) -> None:
+    """Hand what this account learned about Twitch to the shared cache.
+
+    Done once per account database. Every one of these rows is a fact about
+    a channel rather than about whose match it turned up in, and keeping
+    them apart meant 53,449 rows across fourteen databases for 29,655
+    distinct channels - and a new Riot ID starting from nothing while 87% of
+    the channels it was about to look at were already written down next door.
+
+    The local tables are left where they are rather than dropped. They are
+    not read again, and a migration that deletes the only copy of something
+    is a migration that has to be right first time.
+    """
+    done = conn.execute(
+        "SELECT name FROM main.sqlite_master WHERE type='table' "
+        "AND name='twitch_adopted'"
+    ).fetchone()
+    if done:
+        return
+    for table in SHARED_TABLES:
+        exists = conn.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table' AND name=?",
+            (table,),
+        ).fetchone()
+        if not exists:
+            continue
+        columns = [r["name"] for r in conn.execute(f"PRAGMA main.table_info({table})")]
+        shared_columns = {
+            r["name"] for r in conn.execute(f"PRAGMA shared.table_info({table})")
+        }
+        keep = [c for c in columns if c in shared_columns]
+        if not keep:
+            continue
+        names = ", ".join(keep)
+        conn.execute(
+            f"INSERT OR IGNORE INTO shared.{table} ({names}) "
+            f"SELECT {names} FROM main.{table}"
+        )
+    conn.execute("CREATE TABLE IF NOT EXISTS twitch_adopted (done INTEGER)")
+    conn.commit()
 
 
 def _backfill_finished(conn: sqlite3.Connection) -> None:

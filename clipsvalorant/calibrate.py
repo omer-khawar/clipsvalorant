@@ -458,7 +458,7 @@ def backfill(cfg, *, limit: int = 50, force: bool = False) -> list[str]:
                    v.created_epoch, v.end_epoch
             FROM encounter e
             JOIN match m      ON m.id = e.match_id
-            JOIN twitch_vod v ON v.id = e.vod_id
+            JOIN shared.twitch_vod v ON v.id = e.vod_id
             WHERE e.vod_id IS NOT NULL AND e.verdict IN ('confirmed', 'likely')
             ORDER BY m.started_at_epoch DESC
             LIMIT ?

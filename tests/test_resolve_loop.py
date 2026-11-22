@@ -639,3 +639,72 @@ def test_bios_arrive_in_one_request_not_one_each(resolved, sample_match):
     assert tw.user_calls, "nobody's bio was read at all"
     assert len(tw.user_calls) == 1, f"one call expected, got {tw.user_calls}"
     assert tw.user_calls[0] > 1, "the batch held a single id"
+
+
+def test_the_next_match_is_looked_up_while_this_one_is_being_read(cfg,
+                                                                  sample_payload,
+                                                                  monkeypatch):
+    """A scan alternates between waiting on Twitch and reading frames, and
+    the two share nothing - one is a socket, the other is OCR on the CPU.
+    Run a match ahead, the waiting happens inside the reading instead of
+    beside it. This proves the lookups for the second match really are
+    issued before the first match has finished being resolved."""
+    import threading
+
+    from clipsvalorant import resolve as resolve_mod
+
+    _one_match(cfg, sample_payload)
+    _one_match(cfg, sample_payload, match_id="second-match")
+
+    searched: list[str] = []
+    prefetch_happened = threading.Event()
+    overlapped: list[bool] = []
+
+    class Watching(_StubTwitch):
+        def search_channels(self, name, *, limit=20):
+            searched.append(name)
+            prefetch_happened.set()
+            return []
+
+    monkeypatch.setattr(resolve_mod, "TwitchClient", lambda *a, **k: Watching())
+
+    def slow_first(conn, client, match, **kwargs):
+        """Stands in for Layer 5, which is where a real scan spends its time.
+
+        `resolve_match` is replaced, so nothing else in this scan asks Twitch
+        anything. A search arriving while this is running can only have come
+        from the thread working a match ahead - and if no such thread exists,
+        this waits out the timeout and says so.
+        """
+        overlapped.append(prefetch_happened.wait(timeout=5))
+
+    monkeypatch.setattr(resolve_mod, "resolve_match", slow_first)
+    resolve_mod.resolve_recent(cfg, limit=5, watch_vods=False)
+
+    assert overlapped and overlapped[0], (
+        "the first match finished without the second match's lookups being "
+        "issued: the scan is still waiting on Twitch and reading frames in turn"
+    )
+    assert searched, "the prefetch thread asked Twitch nothing at all"
+
+
+def test_a_prefetch_that_fails_is_not_allowed_to_fail_the_scan(cfg,
+                                                               sample_payload,
+                                                               monkeypatch):
+    """Running ahead is a hint. Whatever it manages to fetch is already in
+    hand when its turn comes, and whatever it does not is fetched then - so
+    a prefetch that explodes may cost speed and nothing else."""
+    from clipsvalorant import resolve as resolve_mod
+
+    _one_match(cfg, sample_payload)
+    _one_match(cfg, sample_payload, match_id="second-match")
+
+    class Exploding(_StubTwitch):
+        def search_channels(self, name, *, limit=20):
+            raise RuntimeError("twitch fell over")
+
+    monkeypatch.setattr(resolve_mod, "TwitchClient", lambda *a, **k: Exploding())
+    monkeypatch.setattr(resolve_mod, "resolve_match", lambda *a, **k: None)
+
+    report = resolve_mod.resolve_recent(cfg, limit=5, watch_vods=False)
+    assert report.matches_checked == 2, "a failing prefetch stopped the scan"

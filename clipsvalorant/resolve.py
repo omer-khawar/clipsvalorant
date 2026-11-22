@@ -35,9 +35,10 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
 from clipsvalorant import calibrate, db
@@ -83,6 +84,14 @@ MIN_WATCH_WINDOW_S = 90
 # to. Outside it the question is meaningless: everyone has gone to bed.
 LIVE_CHECK_H = 6
 MAX_PREFIX_CANDIDATES = 6
+
+# How long a match will wait for the lookups that were started for it a
+# match ago. Normally zero - they were issued while the previous match's
+# frames were being read, which takes far longer. The cap is here so that
+# one slow Twitch call cannot turn a head start into a delay: past this,
+# the match fetches what it needs itself and the prefetch's answer is
+# simply used by whoever wants it next.
+PREFETCH_WAIT_S = 20.0
 
 # How long after a broadcast people are still cutting clips out of its VOD.
 CLIP_LOOKAHEAD_DAYS = 14
@@ -440,6 +449,10 @@ class ResolveReport:
     # which is the channel being known to have no archive at all: one is a
     # question answered off disk, the other is a question asked twice.
     listings_reused: int = 0
+    # Of `listings_read`, how many were fetched a match ahead,
+    # while the previous match's frames were being read. The scan
+    # never waited for these.
+    listings_prefetched: int = 0
     searches_read: int = 0
     searches_known: int = 0
     frames_read: int = 0
@@ -545,7 +558,7 @@ def _known_aliases(conn: sqlite3.Connection, name: str, tag: str) -> list[sqlite
     return conn.execute(
         """
         SELECT a.channel_id, a.source, a.confidence, c.login, c.display_name
-        FROM alias a LEFT JOIN twitch_channel c ON c.id = a.channel_id
+        FROM shared.alias a LEFT JOIN shared.twitch_channel c ON c.id = a.channel_id
         WHERE a.riot_name = ? COLLATE NOCASE AND a.riot_tag = ? COLLATE NOCASE
         """,
         (name, tag),
@@ -560,7 +573,7 @@ def _remember_channel(conn: sqlite3.Connection, row: dict) -> None:
     read_at = now if row.get("description") is not None else None
     conn.execute(
         """
-        INSERT INTO twitch_channel (id, login, display_name, description,
+        INSERT INTO shared.twitch_channel (id, login, display_name, description,
                                     description_fetched_at,
                                     profile_image_url, first_seen, last_seen)
         VALUES (?,?,?,?,?,?,?,?)
@@ -620,7 +633,7 @@ def _fresh_bios(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
         for row in conn.execute(
             "SELECT id, description, "
             "       COALESCE(description_fetched_at, first_seen) AS read_at "
-            f"FROM twitch_channel WHERE description IS NOT NULL AND id IN ({marks})",
+            f"FROM shared.twitch_channel WHERE description IS NOT NULL AND id IN ({marks})",
             chunk,
         ):
             read_at = db.to_epoch(row["read_at"])
@@ -632,7 +645,7 @@ def _fresh_bios(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
 def _remember_vod(conn: sqlite3.Connection, vod: Vod) -> None:
     conn.execute(
         """
-        INSERT INTO twitch_vod (id, channel_id, stream_id, title, created_at,
+        INSERT INTO shared.twitch_vod (id, channel_id, stream_id, title, created_at,
                                 created_epoch, duration_s, end_epoch, url, fetched_at)
         VALUES (?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET
@@ -653,7 +666,7 @@ def _remember_alias(
     is worse than none: Layer 2 returns it first and skips every later check."""
     conn.execute(
         """
-        INSERT INTO alias (riot_name, riot_tag, channel_id, source, confidence, confirmed_at)
+        INSERT INTO shared.alias (riot_name, riot_tag, channel_id, source, confidence, confirmed_at)
         VALUES (?,?,?,?,?,?)
         ON CONFLICT(riot_name, riot_tag, channel_id) DO UPDATE SET
             source = excluded.source,
@@ -693,14 +706,14 @@ def _forget_alias(
     whose frames went wrong is not enough to undo that.
     """
     row = conn.execute(
-        "SELECT source FROM alias WHERE riot_name = ? COLLATE NOCASE "
+        "SELECT source FROM shared.alias WHERE riot_name = ? COLLATE NOCASE "
         "AND riot_tag = ? COLLATE NOCASE AND channel_id = ?",
         (player.name, player.tag, channel_id),
     ).fetchone()
     if row is None or row["source"] not in _UNWATCHED_SOURCES:
         return False
     conn.execute(
-        "DELETE FROM alias WHERE riot_name = ? COLLATE NOCASE "
+        "DELETE FROM shared.alias WHERE riot_name = ? COLLATE NOCASE "
         "AND riot_tag = ? COLLATE NOCASE AND channel_id = ?",
         (player.name, player.tag, channel_id),
     )
@@ -777,6 +790,60 @@ def _confirmation_would_be_lost(
     return row is not None and row["verdict"] in ("confirmed", "likely")
 
 
+def _warm_next(lookups: "Lookups", row, my_name: str, my_tag: str) -> None:
+    """Run one match's Twitch lookups early, on a thread of its own.
+
+    Everything here is a hint and nothing waits on it. It searches for every
+    lobby-mate rather than only the ones with no alias, because reading the
+    alias table would mean a database connection and the saving is nil -
+    nine aliases exist across all fourteen databases on this machine.
+    """
+    try:
+        match = Match.model_validate(json.loads(row["raw_json"]))
+        me = match.find_me(my_name, my_tag)
+        if me is None:
+            return
+        started = match.metadata.started_at
+        start = int((started.replace(tzinfo=timezone.utc)
+                     if started.tzinfo is None else started).timestamp())
+        end = start + (match.metadata.game_length_in_ms or 0) // 1000
+        names = [p.name for p in match.players if p.puuid != me.puuid]
+        if names:
+            lookups.warm(names, end)
+    except Exception as exc:  # a hint must never fail a scan
+        log.debug("Could not warm the next match: %s", exc)
+
+
+def channels_worth_listing(name: str, hits: list[dict]) -> list[str]:
+    """Which channels a name search makes candidates of, as ids.
+
+    The same predicate `resolve_match` applies below, factored out because
+    the prefetcher needs it too and two copies would drift - and a drifting
+    copy here would prefetch the wrong listings, which is invisible: the
+    scan would simply be slower and nobody would know why.
+    """
+    target = normalise(name)
+    out: list[str] = []
+    near = 0
+    for hit in hits:
+        login = hit.get("broadcaster_login", "")
+        display = hit.get("display_name", "")
+        exact = normalise(login) == target or normalise(display) == target
+        prefix = not exact and len(target) >= MIN_PREFIX_LEN and (
+            _prefix_related(name, login, min_len=MIN_PREFIX_LEN)
+            or _prefix_related(name, display, min_len=MIN_PREFIX_LEN)
+        )
+        if prefix:
+            if near >= MAX_PREFIX_CANDIDATES:
+                continue
+            near += 1
+        if not (exact or prefix):
+            continue
+        if hit.get("id"):
+            out.append(hit["id"])
+    return out
+
+
 def _prefix_related(a: str, b: str, *, min_len: int = 3) -> bool:
     """Is one normalised name a prefix of the other? 'vae' <-> 'vaerie'.
 
@@ -821,7 +888,7 @@ def _no_archive_before(conn: sqlite3.Connection, ids: list[str],
         chunk = ids[start_i:start_i + 400]
         marks = ",".join("?" * len(chunk))
         out.update(r["channel_id"] for r in conn.execute(
-            f"SELECT channel_id FROM twitch_no_archive "
+            f"SELECT channel_id FROM shared.twitch_no_archive "
             f"WHERE asked_at_epoch >= ? AND channel_id IN ({marks})",
             (cutoff, *chunk),
         ))
@@ -836,12 +903,12 @@ def _remember_archive_state(conn: sqlite3.Connection, channel_id: str,
     a negative can never outlive the broadcast that disproves it.
     """
     if had_any:
-        conn.execute("DELETE FROM twitch_no_archive WHERE channel_id = ?",
+        conn.execute("DELETE FROM shared.twitch_no_archive WHERE channel_id = ?",
                      (channel_id,))
         return
     now = datetime.now(timezone.utc)
     conn.execute(
-        "INSERT INTO twitch_no_archive (channel_id, asked_at_epoch, asked_at) "
+        "INSERT INTO shared.twitch_no_archive (channel_id, asked_at_epoch, asked_at) "
         "VALUES (?,?,?) ON CONFLICT(channel_id) DO UPDATE SET "
         "asked_at_epoch = excluded.asked_at_epoch, asked_at = excluded.asked_at",
         (channel_id, int(now.timestamp()), now.isoformat(timespec="seconds")),
@@ -921,14 +988,24 @@ class Lookups:
     call would have returned.
     """
 
-    __slots__ = ("client", "_searches", "_listings", "_bios", "_lock", "report")
+    __slots__ = ("client", "_searches", "_listings", "_bios", "_lock",
+                 "report", "_unwritten", "db_path")
 
-    def __init__(self, client: TwitchClient, report: ResolveReport) -> None:
+    def __init__(self, client: TwitchClient, report: ResolveReport,
+                 db_path=None) -> None:
         self.client = client
         self.report = report
+        # Where the prefetch thread opens its own read-only connection. A
+        # SQLite connection belongs to the thread that made it, and every
+        # write here stays on the main one, so this is only ever read from.
+        self.db_path = db_path
         self._searches: dict[str, list[dict] | str] = {}
         self._listings: dict[str, list[Vod] | str] = {}
         self._bios: dict[str, str] = {}
+        # Listings fetched but not yet written down. The prefetch thread may
+        # not touch the database, so what it learns is persisted by the main
+        # thread the moment it asks for the same channels.
+        self._unwritten: set[str] = set()
         self._lock = threading.Lock()
 
     # ---- Layer 1 -------------------------------------------------------
@@ -968,14 +1045,96 @@ class Lookups:
         self, channel_ids: set[str], conn: sqlite3.Connection, match_end: int
     ) -> dict[str, list[Vod] | str]:
         """Each channel's broadcasts, asked once per scan rather than per match."""
-        fresh = {cid for cid in channel_ids if cid not in self._listings}
+        with self._lock:
+            fresh = {cid for cid in channel_ids if cid not in self._listings}
         if fresh:
-            self._listings.update(
-                _prefetch_videos(self.client, fresh, self.report, conn, match_end)
-            )
+            got = _prefetch_videos(self.client, fresh, self.report, conn, match_end)
+            with self._lock:
+                self._listings.update(got)
         self.report.listings_reused += len(channel_ids) - len(fresh)
-        return {cid: self._listings[cid] for cid in channel_ids
-                if cid in self._listings}
+        self.write_down(conn)
+        with self._lock:
+            return {cid: self._listings[cid] for cid in channel_ids
+                    if cid in self._listings}
+
+    def write_down(self, conn: sqlite3.Connection) -> None:
+        """Persist whatever the prefetch thread learned but could not store."""
+        with self._lock:
+            owed = list(self._unwritten)
+            self._unwritten.clear()
+            got = {cid: self._listings.get(cid) for cid in owed}
+        for cid, vods in got.items():
+            # A failed fetch is not an answer about the channel, so it writes
+            # nothing - the same rule `_prefetch_videos` keeps.
+            if not isinstance(vods, list):
+                continue
+            _remember_archive_state(conn, cid, bool(vods))
+            for vod in vods:
+                _remember_vod(conn, vod)
+
+    def warm(self, names: list[str], match_end: int) -> None:
+        """Fetch the next match's searches and listings, off the main thread.
+
+        A scan alternates between waiting on Twitch and reading frames, and
+        the two use nothing in common: one is a socket, the other is OCR on
+        the CPU. Run one match ahead, the waiting disappears into the
+        reading.
+
+        Touches no database connection. It reads the no-archive notes through
+        a connection of its own and leaves every write to `write_down`,
+        because a SQLite connection belongs to one thread and the main one is
+        in the middle of a transaction.
+
+        Anything here is a hint. If it fetches too much, too little, or
+        nothing at all, the main path still asks for exactly what it needs -
+        this only decides whether the answer is already in hand.
+        """
+        try:
+            answers = self.search(names)
+            wanted: set[str] = set()
+            for name, hits in answers.items():
+                if isinstance(hits, list):
+                    wanted.update(channels_worth_listing(name, hits))
+            with self._lock:
+                wanted -= set(self._listings)
+            if not wanted:
+                return
+            known: set[str] = set()
+            if self.db_path is not None:
+                try:
+                    ro = sqlite3.connect(
+                        f"file:{Path(self.db_path).as_posix()}?mode=ro", uri=True)
+                    ro.row_factory = sqlite3.Row
+                    try:
+                        db.attach_shared(ro, Path(self.db_path), read_only=True)
+                        known = _no_archive_before(ro, sorted(wanted), match_end)
+                    finally:
+                        ro.close()
+                except sqlite3.Error:
+                    known = set()
+            ask = sorted(wanted - known)
+            if not ask:
+                return
+            with ThreadPoolExecutor(
+                max_workers=min(LOOKUP_WORKERS, len(ask))
+            ) as pool:
+                jobs = {pool.submit(self.client.videos, cid, limit=100): cid
+                        for cid in ask}
+                got: dict[str, list[Vod] | str] = {}
+                for job, cid in jobs.items():
+                    try:
+                        got[cid] = job.result()
+                    except Exception as exc:
+                        got[cid] = str(exc)
+            with self._lock:
+                for cid, vods in got.items():
+                    if cid not in self._listings:
+                        self._listings[cid] = vods
+                        self._unwritten.add(cid)
+            self.report.listings_read += len(ask)
+            self.report.listings_prefetched += len(ask)
+        except Exception as exc:  # a hint must never fail a scan
+            log.debug("Prefetch for the next match gave up: %s", exc)
 
     # ---- Layer 3 --------------------------------------------------------
 
@@ -1664,7 +1823,7 @@ def audit_verdicts(
             "       v.created_epoch, v.end_epoch, v.title "
             "FROM encounter e "
             "JOIN match m ON m.id = e.match_id "
-            "JOIN twitch_vod v ON v.id = e.vod_id "
+            "JOIN shared.twitch_vod v ON v.id = e.vod_id "
             "WHERE e.verdict IN ('rejected', 'unconfirmed') "
             "  AND e.vod_id IS NOT NULL "
             "ORDER BY m.started_at_epoch DESC LIMIT ?",
@@ -1814,68 +1973,117 @@ def resolve_recent(
             # asked for its broadcast listing once per match it was a
             # candidate in - 1,191 calls covering 920 channels on a cold
             # fourteen-day scan, one channel asked about 29 times.
-            lookups = Lookups(client, report)
-            for row in rows:
-                # Checked per match rather than per candidate here, so a
-                # stopped scan leaves whole matches behind it rather than
-                # one half-judged.
-                if cancel.cancelled:
-                    report.errors.append(
-                        f"stopped after {report.matches_checked} of {len(rows)} matches"
-                    )
-                    break
-                match = Match.model_validate(json.loads(row["raw_json"]))
-                me = match.find_me(cfg.riot_name, cfg.riot_tag)
-                if me is None:
-                    continue
-                report.matches_checked += 1
-                # The attempt is written down before the work, not after it.
-                # A match killed part-way - a deploy, a host that stops on a
-                # timer - otherwise leaves no trace it was ever tried, so the
-                # next run picks the same match, dies in the same place, and a
-                # scan that resumes perfectly cleanly never advances past it.
-                # Recording the attempt first makes MAX_ATTEMPTS a ceiling on
-                # being interrupted as well as on failing.
-                conn.execute(
-                    "UPDATE match SET resolve_attempts = resolve_attempts + 1 "
-                    "WHERE id = ?",
-                    (row["id"],),
+            lookups = Lookups(client, report, db_path=cfg.db_path)
+            # And one thread running a match ahead. A scan alternates
+            # between waiting on Twitch and reading frames, and the two
+            # share nothing - one is a socket, the other is OCR - so the
+            # waiting can happen inside the reading instead of beside it.
+            warmer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="warm")
+            try:
+                _resolve_rows(
+                    conn, client, cfg, rows, report=report, game_id=game_id,
+                    watcher=watcher, cancel=cancel, lookups=lookups,
+                    warmer=warmer, on_match=on_match,
                 )
+            finally:
+                # Never waited on, so a stopped scan is not held up by a
+                # lookup for a match it will not reach. Anything already
+                # fetched is written down on the way out.
+                warmer.shutdown(wait=False, cancel_futures=True)
+                lookups.write_down(conn)
                 conn.commit()
-                try:
-                    resolve_match(conn, client, match, my_puuid=me.puuid,
-                                  report=report, game_id=game_id,
-                                  watcher=watcher, cancel=cancel,
-                                  lookups=lookups)
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    # One match must not cost the rest of the scan. Anything
-                    # this match wrote stays written, it is not stamped as
-                    # finished, and the next match carries on - where this
-                    # used to abort the whole run and leave every match after
-                    # it untouched and looking settled.
-                    report.errors.append(f"{row['id'][:8]}: {exc}")
-                    log.warning("Resolve failed on %s: %s", row["id"], exc,
-                                exc_info=True)
-                    conn.commit()
-                    continue
-                # Only a match that got all the way through is stamped as
-                # resolved. `resolve_attempts` says how often we started;
-                # `resolve_finished` says how often we got to the end, and
-                # `matches_due` reads them as the different questions they
-                # are. An interrupted start used to count as a look, which
-                # let a host that stops on a timer settle a match nobody had
-                # examined.
-                conn.execute(
-                    "UPDATE match SET last_resolved_at = ?, "
-                    "resolve_finished = resolve_finished + 1 WHERE id = ?",
-                    (db.utcnow(), row["id"]),
-                )
-                conn.commit()
-                if on_match is not None:
-                    try:
-                        on_match(row["id"], report)
-                    except Exception:
-                        log.debug("progress callback failed", exc_info=True)
     return report
+
+
+def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
+                  cancel, lookups, warmer, on_match):
+    """The scan loop itself, so that the thread running a match ahead of it
+    is shut down by one `finally` rather than by every path out of here."""
+    ahead: "Future | None" = None
+    for position, row in enumerate(rows):
+        # Checked per match rather than per candidate here, so a
+        # stopped scan leaves whole matches behind it rather than
+        # one half-judged.
+        if cancel.cancelled:
+            report.errors.append(
+                f"stopped after {report.matches_checked} of {len(rows)} matches"
+            )
+            break
+        match = Match.model_validate(json.loads(row["raw_json"]))
+        me = match.find_me(cfg.riot_name, cfg.riot_tag)
+        if me is None:
+            continue
+        report.matches_checked += 1
+
+        # The lookups for THIS match were started while the previous
+        # one was being read, so they are normally already done.
+        # Collected before anything else touches them, because two
+        # threads asking Twitch for the same channel at the same
+        # moment would be two calls for one answer. The wait is
+        # capped: a slow prefetch must never become the thing a scan
+        # is waiting for, and anything it has not finished is simply
+        # fetched below, exactly as it was before.
+        if ahead is not None:
+            try:
+                ahead.result(timeout=PREFETCH_WAIT_S)
+            except Exception:
+                log.debug("prefetch for this match did not land",
+                          exc_info=True)
+            ahead = None
+
+        # Start the next match's now, so they happen while this
+        # match's broadcasts are being read rather than after.
+        nxt = rows[position + 1] if position + 1 < len(rows) else None
+        if nxt is not None and not cancel.cancelled:
+            ahead = warmer.submit(_warm_next, lookups, nxt,
+                                  cfg.riot_name, cfg.riot_tag)
+        # The attempt is written down before the work, not after it.
+        # A match killed part-way - a deploy, a host that stops on a
+        # timer - otherwise leaves no trace it was ever tried, so the
+        # next run picks the same match, dies in the same place, and a
+        # scan that resumes perfectly cleanly never advances past it.
+        # Recording the attempt first makes MAX_ATTEMPTS a ceiling on
+        # being interrupted as well as on failing.
+        conn.execute(
+            "UPDATE match SET resolve_attempts = resolve_attempts + 1 "
+            "WHERE id = ?",
+            (row["id"],),
+        )
+        conn.commit()
+        try:
+            resolve_match(conn, client, match, my_puuid=me.puuid,
+                          report=report, game_id=game_id,
+                          watcher=watcher, cancel=cancel,
+                          lookups=lookups)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            # One match must not cost the rest of the scan. Anything
+            # this match wrote stays written, it is not stamped as
+            # finished, and the next match carries on - where this
+            # used to abort the whole run and leave every match after
+            # it untouched and looking settled.
+            report.errors.append(f"{row['id'][:8]}: {exc}")
+            log.warning("Resolve failed on %s: %s", row["id"], exc,
+                        exc_info=True)
+            conn.commit()
+            continue
+        # Only a match that got all the way through is stamped as
+        # resolved. `resolve_attempts` says how often we started;
+        # `resolve_finished` says how often we got to the end, and
+        # `matches_due` reads them as the different questions they
+        # are. An interrupted start used to count as a look, which
+        # let a host that stops on a timer settle a match nobody had
+        # examined.
+        conn.execute(
+            "UPDATE match SET last_resolved_at = ?, "
+            "resolve_finished = resolve_finished + 1 WHERE id = ?",
+            (db.utcnow(), row["id"]),
+        )
+        conn.commit()
+        if on_match is not None:
+            try:
+                on_match(row["id"], report)
+            except Exception:
+                log.debug("progress callback failed", exc_info=True)
+
