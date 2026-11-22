@@ -198,3 +198,128 @@ and roughly a gigabyte of memory.
 on the box, both under the current code, and put the two numbers side by side.
 Everything else is speculation about hardware, which is the thing this project
 is worst at guessing.
+
+---
+
+## 4. The five-minute budget meets the Twitch bucket
+
+**What was asked for:** a hundred matches for a name never scanned before, in
+under five minutes.
+
+**What a hundred matches actually costs.** Measured 2026-11-22 on this
+machine, `aliii#2008`, 14 days, 96 matches, a cold account database and a
+cold frame cache, with the machine's shared Twitch cache in place:
+
+| bucket | calls | thread-seconds |
+|---|---|---|
+| `twitch.videos` (broadcast listings) | 3,243 | 1,593.1 |
+| `ffmpeg` frame extraction | 191 | 203.1 |
+| `twitch.clips` | 254 | 108.6 |
+| OCR | 115 | 103.7 |
+| `henrik.v4/match` | 27 | 97.9 |
+| `twitch.search.channels` | 663 | 97.4 |
+| **HenrikDev quota sleep** | 37 | **73.0** |
+| everything else | 95 | 61.4 |
+
+Wall clock 531.0s. One confirmed and three likely, against one confirmed and
+four likely already on disk for that account.
+
+**The constraint is the Twitch bucket, and it is arithmetic.** A Helix app
+token carries 800 points a minute - read off `ratelimit-remaining`, which
+answers 799 after a single call. The scan above made **4,336 requests**, so
+it needs **5.42 minutes of Twitch budget** before a single frame is read.
+Nothing about the host, the CPU or the code changes that number. The scan
+stalled 89 seconds between match 33 and match 34 for exactly this reason:
+eight threads reached the ceiling together and each slept out the same
+window.
+
+So **under five minutes for a hundred fresh matches is not reachable at the
+present recall**, and the gap is not waste - it is 3,243 broadcast listings,
+34 a match, with no batch form of `/helix/videos` to buy them more cheaply.
+
+**Three ways out were measured and three of them failed.**
+
+- *Cache the name searches across scans.* Dead weight. Lobby names do not
+  recur between accounts: of `aliii#2008`'s 701 distinct lobby names, 25 (4%)
+  appear in any other database on this machine. Within one account it is 1.48
+  slots per distinct name and 83% appear exactly once, which the scan-wide
+  memory already collects.
+- *Raise `MIN_PREFIX_LEN` so fewer channels are candidates.* It cannot go up;
+  see section 5, it is already too high.
+- *Rule out channels by tier.* `/helix/users` batches a hundred ids and
+  carries `broadcaster_type`, and the tier predicts the answer strongly -
+  P(has an archive) is 28% for a regular channel, 93% for an affiliate, 96%
+  for a partner, and 90% of the channels known to have no archive are
+  regular. It is still not safe. Three of the 21 confirmed-or-likely channels
+  on record are regular, and the retention argument that would have made it
+  lossless does not hold either: 55% of the VODs observed on currently-regular
+  channels were more than eight days old when we read them, the oldest by
+  3,347 days.
+
+**What is left is overlap, and it is worth about 150 seconds.** The three
+costs wait on three different things - HenrikDev at 30 a minute, Twitch at
+800 a minute, and the CPU - and the scan used to pay them one after another.
+Ingest no longer buys the matches a bulk slice cannot reach before the first
+broadcast is opened; they are fetched on a thread while frames are read, and
+`resolve_recent`'s `more` hook judges them in the same scan against the same
+memory.
+
+**What would settle the rest** is a decision rather than a measurement:
+`MAX_PREFIX_CANDIDATES` is 6, and the position of the real channel among the
+candidates a name search yields was measured for every tie on record. Of the
+ten confirmations the filter can still reach, nine sit at position 4 or
+better and one - `Subroza` -> `subroza` - sits at 7. Dropping the cap to 4
+removes about a third of the listings, which is about 80 seconds of Twitch
+budget, and costs that one confirmation. That is a trade between the
+five-minute target and the one thing this program is good at, so it is not a
+decision to take quietly.
+
+---
+
+## 5. Three confirmations could not be found again today
+
+**What was measured.** Every name/channel tie this project has ever made - 34
+of them across nineteen databases - was re-run through the live name search
+and `channels_worth_listing`, the predicate that decides which channels are
+worth a broadcast listing. Four of the fourteen confirmations come back
+unreachable:
+
+| Riot ID | channel | shared prefix |
+|---|---|---|
+| `vae#100` | `vaerie` | 3 |
+| `yay` | `yayster` | 3 |
+| `Liv` | `Livvcote` | 3 |
+| `Marved` | `marved6` | 6, but not among the hits today |
+
+`MIN_PREFIX_LEN` is 5 and `_prefix_related` requires *both* names to reach
+it, so a three-letter Riot ID has no prefix path at all. Those three were
+confirmed when the floor was 3. They still show on the page, because an
+alias is permanent and Layer 2 hands it back before any of this runs - but
+they could not be discovered now. That is 3 of 14 confirmations, and it is
+the shape of the answer to "does this miss streamers": yes, and the amount
+is measurable.
+
+**Why the floor was raised.** At 3 it tied `NeoN#Rage` to `twitch.tv/NeonQuin`
+- a channel that merely begins with those four letters and happened to be
+streaming Valorant - and the clip test called it confirmed and wrote the
+alias down forever. That was the right fix for the evidence available then.
+
+**What has changed since.** The confirmation bar is no longer the clip test.
+It is `CERTAIN_NAMES = 4` lobby names read off a post-game scoreboard, plus
+`other_valorant` to withdraw an alias when the frames show Valorant and none
+of this lobby in it. That is a far stronger gate than the one NeonQuin
+walked through, which is the argument for loosening generation again -
+loose generation, strict confirmation.
+
+**Why it is not simply done.** Every extra candidate is a broadcast listing,
+and section 4 shows listings are already 3,243 of a hundred-match scan's
+4,336 Twitch requests and the reason it cannot fit in five minutes. Lowering
+the floor to 3 moves recall and the clock in opposite directions. The honest
+statement is that this program's recall ceiling and its wall clock are the
+same constraint, and the Twitch bucket sets both.
+
+**What would settle it:** take the three names above, lower the floor to 3 in
+a scratch copy, and count both sides - how many extra listings a hundred
+matches costs, and whether the scoreboard gate rejects everything the looser
+filter lets in. The second half is the one that matters, and `other_valorant`
+plus four names on a scoreboard has never yet produced a false confirmation.
