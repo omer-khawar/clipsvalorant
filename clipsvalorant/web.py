@@ -1169,6 +1169,13 @@ def run_search(
         # aliii#2008: 27 such matches, 98s, 73 of them asleep.
         rest: Any = None
         pool: Any = None
+        # Collected as each one is committed, rather than read back out of
+        # the database afterwards. The resolve is holding a connection to
+        # that file and this thread is writing to it, and opening a third -
+        # which runs the schema migration before it can read - answered
+        # "database is locked" and cost 27 matches of a 96-match scan with
+        # nothing but a one-line note to show for it.
+        bought: list[str] = []
         if report.deferred:
             job.note(
                 f"{len(report.deferred)} match(es) are past the reach of a "
@@ -1178,7 +1185,8 @@ def run_search(
             pool = ThreadPoolExecutor(max_workers=1,
                                       thread_name_prefix="ingest-rest")
             rest = pool.submit(ingest_deferred, acct,
-                               list(report.deferred), cancel=job.token)
+                               list(report.deferred), cancel=job.token,
+                               on_stored=bought.append)
 
         def later() -> list[str]:
             """Whatever that thread managed to buy, once this scan runs dry."""
@@ -1195,11 +1203,9 @@ def run_search(
                 )
             for err in got.errors[:3]:
                 job.say(f"! {err}")
-            with db.session(acct.db_path) as rest_conn:
-                fresh, _expired, _settled = matches_due(
-                    rest_conn, since_epoch=cutoff, need_highlight=False
-                )
-            return fresh
+            # No matches_due filter needed: every one of these was stored
+            # seconds ago and has never been looked at.
+            return list(bought)
 
         try:
             found = resolve_recent(
