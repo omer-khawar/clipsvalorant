@@ -708,3 +708,122 @@ def test_a_prefetch_that_fails_is_not_allowed_to_fail_the_scan(cfg,
 
     report = resolve_mod.resolve_recent(cfg, limit=5, watch_vods=False)
     assert report.matches_checked == 2, "a failing prefetch stopped the scan"
+
+
+def test_a_match_that_arrives_late_is_still_judged_in_this_scan(
+        cfg, monkeypatch, sample_payload):
+    """Ingest no longer buys every match before the resolve starts.
+
+    The ones no bulk slice could reach are fetched on a thread while the
+    broadcasts are read, so they land in the database after the loop has
+    already been handed its list. `more` is how they get judged anyway, and
+    without it they would sit unresolved until the next scan - which is the
+    behaviour that made re-typing a Riot ID look as though it did nothing."""
+    import clipsvalorant.resolve as resolve_mod
+
+    _one_match(cfg, sample_payload, match_id="first")
+    monkeypatch.setattr(resolve_mod, "TwitchClient",
+                        lambda *a, **k: _StubTwitch())
+
+    seen: list[str] = []
+
+    def record(conn, client, match, **kwargs):
+        seen.append(kwargs.get("match_id") or match.metadata.match_id)
+
+    monkeypatch.setattr(resolve_mod, "resolve_match", record)
+
+    arrived = []
+
+    def more():
+        """Stands in for the ingest thread: the match appears only now."""
+        if arrived:
+            return []
+        arrived.append(True)
+        _one_match(cfg, sample_payload, match_id="late")
+        return ["late"]
+
+    report = resolve_mod.resolve_recent(
+        cfg, match_ids=["first"], watch_vods=False, more=more)
+
+    assert report.matches_checked == 2, (
+        "the match that arrived during the scan was never looked at"
+    )
+    assert len(seen) == 2
+
+
+def test_the_later_matches_reuse_the_memory_the_scan_already_built(
+        cfg, monkeypatch, sample_payload):
+    """The whole reason `more` exists rather than a second resolve_recent.
+
+    A scan's Twitch bill is about nine name searches and thirty-four
+    broadcast listings a match, and Lookups is what stops the same channel
+    being asked about once per match it appears in. Starting a second
+    resolve would start from an empty memory and buy all of it again."""
+    import clipsvalorant.resolve as resolve_mod
+
+    _one_match(cfg, sample_payload, match_id="first")
+
+    searched: list[str] = []
+
+    class Counting(_StubTwitch):
+        def search_channels(self, name, *, limit=20):
+            searched.append(name)
+            return []
+
+    monkeypatch.setattr(resolve_mod, "TwitchClient", lambda *a, **k: Counting())
+
+    # Both waves are the same lobby, so a shared memory means the second one
+    # asks Twitch nothing at all.
+    real = resolve_mod.resolve_match
+    waves: list[int] = []
+
+    def watching(conn, client, match, **kwargs):
+        lookups = kwargs.get("lookups")
+        assert lookups is not None, "the loop must pass its memory down"
+        waves.append(len(searched))
+        return real(conn, client, match, **kwargs)
+
+    monkeypatch.setattr(resolve_mod, "resolve_match", watching)
+
+    arrived = []
+
+    def more_once():
+        if arrived:
+            return []
+        arrived.append(True)
+        _one_match(cfg, sample_payload, match_id="late")
+        return ["late"]
+
+    resolve_mod.resolve_recent(
+        cfg, match_ids=["first"], watch_vods=False, more=more_once)
+
+    assert len(waves) == 2, "both waves should have run"
+    assert waves[1] == len(searched), (
+        "the second wave searched names the first wave had already bought"
+    )
+
+
+def test_a_more_that_fails_does_not_lose_the_scan(cfg, monkeypatch,
+                                                  sample_payload):
+    """It is fed by a thread doing network work, so it can raise. Every
+    match already judged is already committed, and a scan that threw away a
+    finished resolve because the tail failed would be worse than one that
+    says the tail is missing."""
+    import clipsvalorant.resolve as resolve_mod
+
+    _one_match(cfg, sample_payload, match_id="first")
+    monkeypatch.setattr(resolve_mod, "TwitchClient",
+                        lambda *a, **k: _StubTwitch())
+    monkeypatch.setattr(resolve_mod, "resolve_match",
+                        lambda *a, **k: None)
+
+    def more():
+        raise RuntimeError("the ingest thread died")
+
+    report = resolve_mod.resolve_recent(
+        cfg, match_ids=["first"], watch_vods=False, more=more)
+
+    assert report.matches_checked == 1
+    assert any("the ingest thread died" in e for e in report.errors), (
+        "a failed tail must be said out loud, not swallowed"
+    )

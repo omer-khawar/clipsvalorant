@@ -12,6 +12,7 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import timezone
+from typing import Callable
 
 from clipsvalorant import db
 from clipsvalorant.cancel import CancelToken, NullToken
@@ -58,6 +59,13 @@ class IngestReport:
     # claim nobody can check.
     in_bulk: int = 0
     slices: int = 0
+    # The matches a slice could not reach, left for later on purpose. Each
+    # one costs a detail call of its own, which is the only part of ingest
+    # expensive enough to exhaust the quota, and nothing in the resolve
+    # needs them before it starts - so the caller can buy them on a thread
+    # while the first match's broadcasts are being read. Empty unless
+    # `defer_misses` was asked for.
+    deferred: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -494,6 +502,7 @@ def ingest(
     refetch: bool = False,
     since_epoch: int | None = None,
     cancel: CancelToken | None = None,
+    defer_misses: bool = False,
 ) -> IngestReport:
     """Store every match inside the window, up to `limit` of them.
 
@@ -509,6 +518,17 @@ def ingest(
     per Riot request it triggers behind the scenes, and when the window runs
     dry the client sleeps it out, so fetching forty matches to resolve twelve
     is not merely wasteful, it is most of the wall clock.
+
+    `defer_misses` hands that last cost back to the caller rather than
+    paying it here. A slice reaches ten matches per map and no further, so
+    a hundred matches leaves about thirty for which there is no answer but
+    a detail call each - measured on `aliii#2008`, seven slices covered 69
+    and the remaining 27 cost 98 seconds, 73 of them asleep waiting out a
+    quota window. Nothing in the resolve needs those matches before it
+    starts, and the resolve waits on Twitch rather than on HenrikDev, so a
+    caller that buys them on a thread while the first broadcasts are being
+    read pays no wall clock for them at all. Their ids come back in
+    `report.deferred` and `ingest_deferred` below is what finishes them.
     """
     report = IngestReport()
     cancel = cancel or NullToken()
@@ -558,8 +578,15 @@ def ingest(
                         report.too_old += 1
                         continue
 
+                bulk = in_bulk.get(match_id)
+                if bulk is None and defer_misses:
+                    # The one call in ingest expensive enough to exhaust
+                    # the quota, and the only one nothing is waiting on.
+                    report.deferred.append(match_id)
+                    continue
+
                 try:
-                    match = in_bulk.get(match_id) or client.match_detail(
+                    match = bulk or client.match_detail(
                         match_id, cfg.region
                     )
                     found = persist_match(
@@ -579,6 +606,67 @@ def ingest(
                 conn.commit()
                 report.stored += 1
                 report.highlights += found
+
+    return report
+
+
+def ingest_deferred(
+    cfg: Config,
+    match_ids: list[str],
+    *,
+    cancel: CancelToken | None = None,
+    on_stored: Callable[[str], None] | None = None,
+) -> IngestReport:
+    """Buy the matches a slice could not reach, off the critical path.
+
+    These are the older matches on a map that was played more than ten times
+    in the window: the slice answers with that map's ten most recent and
+    there is no page two, so each of these costs a detail call. Thirty of
+    them is about fifty points against a thirty-a-minute key, which is two
+    quota windows of waiting - and that waiting is why ingest used to take
+    two minutes before the first broadcast was opened.
+
+    It is a separate function rather than a flag because of what the caller
+    does with it: run it on a thread beside the resolve. The two wait on
+    different quotas, HenrikDev here and Twitch there, and the resolve is
+    also where the CPU goes, so the sleeping costs nothing. Each match is
+    committed on its own so that whatever arrives before the resolve runs
+    dry is already there to be picked up.
+    """
+    report = IngestReport(seen=len(match_ids))
+    cancel = cancel or NullToken()
+    if not match_ids:
+        return report
+
+    with db.session(cfg.db_path) as conn:
+        with HenrikClient(cfg.henrik_api_key, cancel=cancel) as client:
+            for match_id in match_ids:
+                # Between matches, not inside one: a half-written match is
+                # worse than one more fetch.
+                cancel.check()
+                try:
+                    match = client.match_detail(match_id, cfg.region)
+                    found = persist_match(
+                        conn,
+                        match,
+                        my_name=cfg.riot_name,
+                        my_tag=cfg.riot_tag,
+                        region=cfg.region,
+                        raw=match.raw or None,
+                    )
+                except (HenrikError, LookupError, ValueError) as exc:
+                    report.failed += 1
+                    report.errors.append(f"{match_id}: {exc}")
+                    log.warning("Failed on %s: %s", match_id, exc)
+                    continue
+                conn.commit()
+                report.stored += 1
+                report.highlights += found
+                if on_stored is not None:
+                    try:
+                        on_stored(match_id)
+                    except Exception as exc:  # a progress note is never fatal
+                        log.debug("on_stored raised: %s", exc)
 
     return report
 

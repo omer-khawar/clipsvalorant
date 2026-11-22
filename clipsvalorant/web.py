@@ -33,6 +33,7 @@ import secrets
 import socket
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import webbrowser
 from collections import deque
@@ -977,7 +978,8 @@ def run_search(
     well its streamers are identified. `fetch` only caps how many matches are
     asked for, which is what stops a wide window becoming unbounded API calls.
     """
-    from clipsvalorant.ingest import ingest, other_modes
+    from clipsvalorant.ingest import (
+        ingest, ingest_deferred, other_modes)
     from clipsvalorant.resolve import resolve_recent, restate_verdicts
     from clipsvalorant.sweep import matches_due
     from clipsvalorant.henrik import HenrikClient, HenrikError
@@ -1010,7 +1012,7 @@ def run_search(
         # outside it is never going to be resolved, and its detail call is
         # the most expensive thing in the whole run.
         report = ingest(acct, limit=fetch, mode=mode, since_epoch=cutoff,
-                        cancel=job.token)
+                        cancel=job.token, defer_misses=True)
         job.say(report.summary())
         for err in report.errors[:5]:
             job.say(f"! {err}")
@@ -1125,9 +1127,13 @@ def run_search(
                 "earlier run and are not being re-checked - that is the quota and "
                 "the minutes they would have cost."
             )
-        job.step("resolve", done=0, total=len(ids))
+        # The deferred matches are counted in from the start. They are
+        # certain to be read - the thread below is buying them - and a bar
+        # that fills up and then keeps going is worse than a longer bar.
+        total = len(ids) + len(report.deferred)
+        job.step("resolve", done=0, total=total)
         job.say(
-            f"Checking {len(ids)} match(es) from the last {days} days for players "
+            f"Checking {total} match(es) from the last {days} days for players "
             "who were streaming"
             + (" (reading the broadcasts, which is the slow part)" if watch else "")
             + "..."
@@ -1145,19 +1151,64 @@ def run_search(
             # showing is the one this run is setting, and a wide window on
             # slow hardware is an hour nobody was warned about.
             left = ""
-            if 3 <= done < len(ids):
+            if 3 <= done < total:
                 pace = (time.time() - began) / done
-                left = f", about {_how_long(pace * (len(ids) - done))} left"
+                left = f", about {_how_long(pace * (total - done))} left"
             job.say(
-                f"match {done}/{len(ids)} checked - "
+                f"match {done}/{total} checked - "
                 f"{len(report.confirmed)} confirmed, {len(report.likely)} likely, "
                 f"{len(report.unverified)} unverified{left}"
             )
 
-        found = resolve_recent(
-            acct, match_ids=ids, watch_vods=watch, on_match=tick,
-            cancel=job.token,
-        )
+        # The matches no bulk slice could reach cost a HenrikDev call each
+        # and nothing in the resolve waits on them, so they are bought here
+        # rather than before the first broadcast is opened. The two halves
+        # wait on different quotas - HenrikDev on this thread, Twitch on the
+        # resolve's - and the resolve is also where the CPU goes, so a quota
+        # window spent asleep here costs no wall clock at all. Measured on
+        # aliii#2008: 27 such matches, 98s, 73 of them asleep.
+        rest: Any = None
+        pool: Any = None
+        if report.deferred:
+            job.note(
+                f"{len(report.deferred)} match(es) are past the reach of a "
+                "bulk call and are being fetched while the broadcasts are "
+                "read."
+            )
+            pool = ThreadPoolExecutor(max_workers=1,
+                                      thread_name_prefix="ingest-rest")
+            rest = pool.submit(ingest_deferred, acct,
+                               list(report.deferred), cancel=job.token)
+
+        def later() -> list[str]:
+            """Whatever that thread managed to buy, once this scan runs dry."""
+            if rest is None:
+                return []
+            got = rest.result()
+            if got.failed:
+                # Said rather than swallowed. A match nobody could buy is a
+                # match nobody looked at, and a summary that counts it as
+                # checked is the failure mode this project pays most for.
+                job.say(
+                    f"! {got.failed} of {got.seen} later match(es) could not "
+                    "be fetched, so they were never checked"
+                )
+            for err in got.errors[:3]:
+                job.say(f"! {err}")
+            with db.session(acct.db_path) as rest_conn:
+                fresh, _expired, _settled = matches_due(
+                    rest_conn, since_epoch=cutoff, need_highlight=False
+                )
+            return fresh
+
+        try:
+            found = resolve_recent(
+                acct, match_ids=ids, watch_vods=watch, on_match=tick,
+                cancel=job.token, more=later if rest is not None else None,
+            )
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
         # Said before the summary, because a result disappearing between two
         # scans of the same account looks exactly like the page losing it.
         if found.restated:

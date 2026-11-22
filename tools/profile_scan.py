@@ -187,6 +187,11 @@ def main() -> int:
                         help="skip Layer 5 entirely, to price it by difference")
     parser.add_argument("--fresh", action="store_true",
                         help="scratch database and scratch frame cache")
+    parser.add_argument("--shared", action="store_true",
+                        help="with --fresh, seed the scratch run with this "
+                             "machine's Twitch cache - a new Riot ID on a "
+                             "box that has scanned before, which is the case "
+                             "the five-minute budget is written about")
     args = parser.parse_args()
 
     _install()
@@ -201,6 +206,16 @@ def main() -> int:
         import dataclasses
         cfg = dataclasses.replace(cfg, db_path=scratch / "clipsvalorant.db")
         print(f"fresh run: {scratch}")
+        if args.shared:
+            # The account knows nothing; the machine knows what it has
+            # always known. Copying rather than attaching the real one keeps
+            # a measurement from writing into it.
+            from clipsvalorant import db as _db
+            real = _db.shared_path(load_config().db_path)
+            if real.exists():
+                shutil.copy2(real, _db.shared_path(cfg.db_path))
+                print(f"seeded the Twitch cache from {real} "
+                      f"({real.stat().st_size / 1e6:.1f} MB)")
 
     job = LoudJob(id="profile", riot_id=args.riot_id, key="", client="profile")
     began = time.monotonic()

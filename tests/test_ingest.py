@@ -606,3 +606,110 @@ def test_a_bulk_answer_that_never_comes_costs_only_itself(cfg, monkeypatch):
 
     assert report.in_bulk == 0
     assert client.detail_calls == ["m0", "m1", "m2"]
+
+
+def test_a_match_no_slice_could_reach_is_left_for_later(cfg, monkeypatch,
+                                                        sample_payload):
+    """The leftovers are the only part of ingest that can exhaust the quota,
+    and nothing in the resolve is waiting on them.
+
+    A slice holds ten per map, so a hundred matches leaves about thirty that
+    cost a detail call each - measured on aliii#2008, 27 of them took 98
+    seconds and 73 of those were spent asleep waiting out a HenrikDev
+    window, all of it before the first broadcast was opened. With
+    `defer_misses` the ids come back instead, for a caller that can buy them
+    on a thread while the resolve reads frames."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+    from clipsvalorant.henrik import BULK_SIZE
+
+    now = datetime.now(timezone.utc)
+    count = BULK_SIZE + 3
+    maps = ["Lotus"] * count
+    listed = _listing(now, list(range(1, count + 1)), maps)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, "Lotus")
+            for e in listed]
+    client = _Client(listed, bulk=bulk, details=bulk[BULK_SIZE:])
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
+                        lambda *a, **k: client)
+
+    report = ingest(cfg, limit=20, defer_misses=True)
+
+    assert client.detail_calls == [], "a deferred match must cost nothing yet"
+    assert report.deferred == [f"m{BULK_SIZE + i}" for i in range(3)]
+    assert report.stored == BULK_SIZE, "only what a slice reached is stored"
+
+
+def test_nothing_is_deferred_unless_it_is_asked_for(cfg, monkeypatch,
+                                                    sample_payload):
+    """The default has to stay the whole answer. `ingest` is also called by
+    the CLI and the sweep, which have no second thread to finish the job on,
+    and a flag that quietly halves what they store would look exactly like
+    matches going missing."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+    from clipsvalorant.henrik import BULK_SIZE
+
+    now = datetime.now(timezone.utc)
+    count = BULK_SIZE + 2
+    listed = _listing(now, list(range(1, count + 1)), ["Lotus"] * count)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, "Lotus")
+            for e in listed]
+    client = _Client(listed, bulk=bulk, details=bulk[BULK_SIZE:])
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
+                        lambda *a, **k: client)
+
+    report = ingest(cfg, limit=20)
+
+    assert report.deferred == []
+    assert report.stored == count
+
+
+def test_the_deferred_matches_are_bought_and_committed_one_at_a_time(
+        cfg, monkeypatch, sample_payload):
+    """Each one commits on its own because the resolve is reading the
+    database at the same time: whatever has arrived when the scan runs dry
+    is what it gets to judge, and a single commit at the end would mean it
+    got none of them."""
+    from datetime import datetime, timezone
+    from clipsvalorant import db
+    from clipsvalorant.ingest import ingest_deferred
+
+    now = datetime.now(timezone.utc)
+    wanted = ["m0", "m1", "m2"]
+    details = [_bulk_match(sample_payload, mid, now, "Lotus")
+               for mid in wanted]
+    client = _Client([], details=details)
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
+                        lambda *a, **k: client)
+
+    report = ingest_deferred(cfg, wanted)
+
+    assert client.detail_calls == wanted
+    assert report.stored == 3
+    with db.session(cfg.db_path) as conn:
+        stored = {r["id"] for r in conn.execute("SELECT id FROM match")}
+    assert stored == set(wanted)
+
+
+def test_a_deferred_match_that_cannot_be_bought_is_reported_not_swallowed(
+        cfg, monkeypatch, sample_payload):
+    """A match nobody could fetch is a match nobody looked at. The count has
+    to survive to the caller, because the one failure mode this project pays
+    most for is a scan presenting a subset as the whole answer."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest_deferred
+
+    now = datetime.now(timezone.utc)
+    # Only the middle one answers; the others raise from the fake.
+    details = [_bulk_match(sample_payload, "m1", now, "Lotus")]
+    client = _Client([], details=details)
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
+                        lambda *a, **k: client)
+
+    report = ingest_deferred(cfg, ["m0", "m1", "m2"])
+
+    assert report.stored == 1
+    assert report.failed == 2
+    assert report.seen == 3
+    assert len(report.errors) == 2

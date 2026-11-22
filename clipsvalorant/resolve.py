@@ -72,8 +72,16 @@ MIN_PREFIX_LEN = 5
 
 # Twitch lookups run this many at a time. They are round trips, not work:
 # the process is idle waiting for each one, and a lobby needs one name
-# search per player and one broadcast listing per candidate. Helix allows
-# 800 points a minute, so the ceiling here is politeness rather than quota.
+# search per player and one broadcast listing per candidate.
+#
+# This used to say the 800 points a minute Helix allows made the width
+# politeness rather than quota. Measured on 2026-11-22 over a hundred
+# matches, that is wrong and it is the binding constraint on the whole
+# program: 4,336 requests, 3,243 of them broadcast listings, which is 5.4
+# minutes of Twitch budget before any of it is read. Eight threads reach
+# that ceiling in bursts and every one of them then sleeps out the same
+# window - the scan stalled 89 seconds between match 33 and match 34.
+# Widening this does not buy throughput, it only makes the bursts sharper.
 LOOKUP_WORKERS = 8
 # Enough of a match inside a broadcast to be worth opening it. Below this there
 # is no room for a sampling point to land on anything.
@@ -1915,6 +1923,7 @@ def resolve_recent(
     watch_vods: bool = True,
     on_match: Callable[[str, "ResolveReport"], None] | None = None,
     cancel: CancelToken | None = None,
+    more: Callable[[], list[str]] | None = None,
 ) -> ResolveReport:
     """Resolve recent matches, optionally reporting after each one.
 
@@ -1923,6 +1932,13 @@ def resolve_recent(
     hung for as long as the work takes. It is handed the match id and the
     running report, and anything it raises is swallowed - a progress bar is
     never a reason to lose a resolve that already happened.
+
+    `more` is asked, once this loop runs dry, for any further match ids
+    worth reading, and may block until it knows. It exists so that the
+    matches ingest deferred - the ones no bulk slice could reach - are
+    judged inside the same scan and against the same Lookups: calling
+    resolve_recent a second time would start from an empty memory and
+    search every lobby name again.
     """
     report = ResolveReport()
     cancel = cancel or NullToken()
@@ -1974,17 +1990,43 @@ def resolve_recent(
             # candidate in - 1,191 calls covering 920 channels on a cold
             # fourteen-day scan, one channel asked about 29 times.
             lookups = Lookups(client, report, db_path=cfg.db_path)
+            done = {r["id"] for r in rows}
             # And one thread running a match ahead. A scan alternates
             # between waiting on Twitch and reading frames, and the two
             # share nothing - one is a socket, the other is OCR - so the
             # waiting can happen inside the reading instead of beside it.
             warmer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="warm")
             try:
-                _resolve_rows(
-                    conn, client, cfg, rows, report=report, game_id=game_id,
-                    watcher=watcher, cancel=cancel, lookups=lookups,
-                    warmer=warmer, on_match=on_match,
-                )
+                # A second wave exists because ingest no longer buys every
+                # match before the first broadcast is opened: the ones a
+                # bulk slice could not reach are bought on a thread while
+                # this loop runs, and `more` is how they get judged in the
+                # same scan - with the same Lookups, which is the point. A
+                # second resolve_recent would re-search every name.
+                while True:
+                    _resolve_rows(
+                        conn, client, cfg, rows, report=report,
+                        game_id=game_id, watcher=watcher, cancel=cancel,
+                        lookups=lookups, warmer=warmer, on_match=on_match,
+                    )
+                    if more is None or cancel.cancelled:
+                        break
+                    try:
+                        extra = [m for m in (more() or []) if m not in done]
+                    except Exception as exc:
+                        report.errors.append(f"later matches not read: {exc}")
+                        break
+                    if not extra:
+                        break
+                    done.update(extra)
+                    holes = ",".join("?" * len(extra))
+                    rows = conn.execute(
+                        f"SELECT id, raw_json FROM match WHERE id IN ({holes}) "
+                        "ORDER BY started_at_epoch DESC",
+                        extra,
+                    ).fetchall()
+                    if not rows:
+                        break
             finally:
                 # Never waited on, so a stopped scan is not held up by a
                 # lookup for a match it will not reach. Anything already
