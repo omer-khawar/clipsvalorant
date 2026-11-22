@@ -89,11 +89,16 @@ def test_known_match_ids(cfg):
 # ------------------------------------------------- the window, before fetching
 
 class _Entry:
-    """A row of the stored-matches listing: an id, a date and a queue."""
+    """A row of the stored-matches listing: an id, a date, a queue and a map.
 
-    def __init__(self, match_id, started_at, mode=None):
+    The map is not decoration. It is what the bulk slices are chosen from,
+    so a fake without one would be testing an ingest that cannot happen.
+    """
+
+    def __init__(self, match_id, started_at, mode=None, map_name=None):
         self.meta = type(
-            "M", (), {"id": match_id, "started_at": started_at, "mode": mode}
+            "M", (), {"id": match_id, "started_at": started_at, "mode": mode,
+                      "map_name": map_name},
         )()
 
 
@@ -107,7 +112,7 @@ class _Client:
     parameter that is accepted and ignored.
     """
 
-    def __init__(self, listed, *, honours_page=True, bulk=None):
+    def __init__(self, listed, *, honours_page=True, bulk=None, details=None):
         self.listed = listed
         self.honours_page = honours_page
         self.calls = []
@@ -115,6 +120,9 @@ class _Client:
         self.detail_calls = []
         self.bulk = list(bulk or [])
         self.bulk_calls = []
+        # Only the tests that care what a fallback stores supply these. The
+        # rest want a detail call to be visible and nothing more.
+        self.details = {m.metadata.match_id: m for m in (details or [])}
 
     def __enter__(self):
         return self
@@ -130,18 +138,30 @@ class _Client:
         start = (page - 1) * size
         return self.listed[start:start + size]
 
-    def recent_matches(self, name, tag, region, *, mode=None, size=10):
-        self.bulk_calls.append((mode, size))
-        return self.bulk
+    def recent_matches(self, name, tag, region, *, mode=None, size=10,
+                       map_name=None):
+        self.bulk_calls.append((mode, size, map_name))
+        if map_name is None:
+            return self.bulk
+        # The real endpoint filters before it counts the ten, which is the
+        # whole reason slicing by map reaches further back than one call can.
+        return [m for m in self.bulk
+                if (m.metadata.map_name or None) == map_name][:size]
 
     def match_detail(self, match_id, region):
         self.detail_calls.append(match_id)
+        if match_id in self.details:
+            return self.details[match_id]
         raise LookupError("detail not needed for this test")
 
 
-def _listing(now, ages_days):
+def _listing(now, ages_days, maps=None):
+    """A listing. `maps` is one map name per entry, or None for a listing
+    that carries no map at all - which is a real case, because a field that
+    moves or vanishes must cost a slower ingest rather than a missing match."""
     from datetime import timedelta
-    return [_Entry(f"m{i}", now - timedelta(days=d))
+    return [_Entry(f"m{i}", now - timedelta(days=d),
+                   map_name=(maps[i] if maps else None))
             for i, d in enumerate(ages_days)]
 
 
@@ -408,9 +428,9 @@ def test_other_modes_asks_nothing_when_nothing_is_filtered(cfg, monkeypatch):
     assert client.calls == []
 
 
-# ------------------------------------------- ten matches for the price of one
+# --------------------------------------- a fortnight for the price of a map
 
-def _bulk_match(sample_payload, match_id, started_at):
+def _bulk_match(sample_payload, match_id, started_at, map_name="Ascent"):
     """One real match payload, re-labelled, the way the bulk answer returns it."""
     import json
 
@@ -419,59 +439,114 @@ def _bulk_match(sample_payload, match_id, started_at):
     data = json.loads(json.dumps(sample_payload["data"]))
     data["metadata"]["match_id"] = match_id
     data["metadata"]["started_at"] = started_at.isoformat().replace("+00:00", "Z")
+    data["metadata"]["map"] = dict(data["metadata"].get("map") or {},
+                                   name=map_name)
     return Match.model_validate(data).with_raw(data)
 
 
-def test_the_newest_matches_arrive_in_one_call_not_one_each(cfg, monkeypatch,
-                                                            sample_payload):
-    """The measurement this exists to keep: /v4/matches returns ten full
-    matches for one point, where ten match_detail calls cost eleven. A scan
-    that pays per match sleeps out two windows to ingest forty of them."""
+def test_the_window_is_bought_a_map_at_a_time(cfg, monkeypatch, sample_payload):
+    """The measurement this exists to keep. /v4/matches returns ten whole
+    matches for one point and ignores `page`, so unsliced it only ever
+    reached the ten most recent and the rest of the window cost a call each.
+    The map filter is applied before the ten are counted, so each map answers
+    with its own ten most recent - measured 2026-11-22, Razor#D4C's Lotus
+    slice reached 5 November where the unfiltered call stopped at the 18th.
+    Six matches over two maps must therefore cost two calls, not six."""
     from datetime import datetime, timezone
     from clipsvalorant.ingest import ingest
 
     now = datetime.now(timezone.utc)
-    listed = _listing(now, [1, 2, 3])
-    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at)
-            for e in listed[:2]]
+    maps = ["Lotus", "Haven", "Lotus", "Haven", "Lotus", "Haven"]
+    listed = _listing(now, [1, 2, 3, 4, 5, 6], maps)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, m)
+            for e, m in zip(listed, maps)]
     client = _Client(listed, bulk=bulk)
     monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
 
     report = ingest(cfg, limit=20)
 
-    assert report.in_bulk == 2
-    assert client.bulk_calls == [("competitive", 10)]
-    assert client.detail_calls == ["m2"], "only what the bulk answer could not reach"
-    assert "2 of them in one call" in report.summary()
+    assert report.in_bulk == 6
+    assert report.slices == 2
+    assert sorted(m for _, _, m in client.bulk_calls) == ["Haven", "Lotus"]
+    assert client.detail_calls == [], "nothing should have cost a call of its own"
 
 
-def test_one_new_match_does_not_buy_a_bulk_answer(cfg, monkeypatch, sample_payload):
+def test_a_map_the_slice_could_not_reach_still_costs_a_call(cfg, monkeypatch,
+                                                            sample_payload):
+    """A slice holds ten. The eleventh match on one map inside the window is
+    the one case slicing cannot cover, and it must fall back rather than go
+    missing - a match quietly dropped is the failure this project is most
+    careful about."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+    from clipsvalorant.henrik import BULK_SIZE
+
+    now = datetime.now(timezone.utc)
+    count = BULK_SIZE + 2
+    maps = ["Lotus"] * count
+    listed = _listing(now, list(range(1, count + 1)), maps)
+    # The endpoint answers with its ten most recent on that map; the two
+    # oldest are past what one slice can hold.
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, "Lotus")
+            for e in listed]
+    client = _Client(listed, bulk=bulk, details=bulk[BULK_SIZE:])
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
+
+    report = ingest(cfg, limit=20)
+
+    assert report.in_bulk == BULK_SIZE
+    assert report.slices == 1
+    assert client.detail_calls == [f"m{BULK_SIZE}", f"m{BULK_SIZE + 1}"]
+    assert report.stored == count, "every match in the window is still stored"
+
+
+def test_one_match_on_a_map_does_not_buy_a_slice(cfg, monkeypatch, sample_payload):
     """It is the same single call either way, and a point spent to save a
     point is a point spent."""
     from datetime import datetime, timezone
     from clipsvalorant.ingest import ingest
 
     now = datetime.now(timezone.utc)
-    listed = _listing(now, [1])
+    listed = _listing(now, [1, 2], ["Lotus", "Haven"])
     client = _Client(listed, bulk=[])
     monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
 
     ingest(cfg, limit=20)
 
     assert client.bulk_calls == []
-    assert client.detail_calls == ["m0"]
+    assert client.detail_calls == ["m0", "m1"]
 
 
-def test_a_scan_with_nothing_new_spends_nothing_on_details(cfg, monkeypatch,
-                                                           sample_payload):
-    """People re-enter the same Riot ID constantly. The second scan should
-    cost the listing and nothing else."""
+def test_a_listing_with_no_map_still_ingests_every_match(cfg, monkeypatch,
+                                                         sample_payload):
+    """The slices are chosen off a field the listing happens to carry. If it
+    moves or vanishes the ingest gets slower, and that is all it may do."""
     from datetime import datetime, timezone
     from clipsvalorant.ingest import ingest
 
     now = datetime.now(timezone.utc)
     listed = _listing(now, [1, 2, 3])
-    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at) for e in listed]
+    client = _Client(listed, bulk=[])
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
+
+    ingest(cfg, limit=20)
+
+    assert client.bulk_calls == []
+    assert client.detail_calls == ["m0", "m1", "m2"]
+
+
+def test_a_slice_is_never_bought_for_matches_already_on_disk(cfg, monkeypatch,
+                                                             sample_payload):
+    """People re-enter the same Riot ID constantly. The second scan should
+    cost the listing and nothing else - no slices, no details."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+
+    now = datetime.now(timezone.utc)
+    maps = ["Lotus", "Lotus", "Lotus"]
+    listed = _listing(now, [1, 2, 3], maps)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, "Lotus")
+            for e in listed]
     client = _Client(listed, bulk=bulk)
     monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
 
@@ -487,6 +562,29 @@ def test_a_scan_with_nothing_new_spends_nothing_on_details(cfg, monkeypatch,
     assert again.detail_calls == []
 
 
+def test_a_slice_is_never_bought_for_matches_past_the_window(cfg, monkeypatch,
+                                                             sample_payload):
+    """The window is applied before the slices are chosen. A map played only
+    outside it must not buy a call, because nothing it answers with would be
+    stored."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+
+    now = datetime.now(timezone.utc)
+    maps = ["Lotus", "Lotus", "Haven", "Haven"]
+    listed = _listing(now, [1, 2, 30, 40], maps)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, m)
+            for e, m in zip(listed, maps)]
+    client = _Client(listed, bulk=bulk)
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
+
+    cutoff = int(now.timestamp()) - 14 * 86400
+    report = ingest(cfg, limit=20, since_epoch=cutoff)
+
+    assert [m for _, _, m in client.bulk_calls] == ["Lotus"]
+    assert report.too_old == 2
+
+
 def test_a_bulk_answer_that_never_comes_costs_only_itself(cfg, monkeypatch):
     """A new endpoint must not be able to break ingest. If it fails, every
     match it would have covered costs its own call, exactly as before."""
@@ -495,7 +593,7 @@ def test_a_bulk_answer_that_never_comes_costs_only_itself(cfg, monkeypatch):
     from clipsvalorant.ingest import ingest
 
     now = datetime.now(timezone.utc)
-    listed = _listing(now, [1, 2, 3])
+    listed = _listing(now, [1, 2, 3], ["Lotus", "Lotus", "Lotus"])
     client = _Client(listed)
 
     def explode(*a, **k):

@@ -52,10 +52,12 @@ class IngestReport:
     # ran to the cutoff deliberately keeps the whole page it crossed on -
     # entries past the window and all, which `too_old` then drops.
     oldest_listed: int | None = None
-    # How many of the new matches arrived in the one bulk answer rather than
-    # costing a call each. Reported because the whole point of the bulk call
-    # is quota, and a number nobody can see is a claim nobody can check.
+    # How many of the new matches arrived in a bulk answer rather than
+    # costing a call each, and how many calls that took. Reported because the
+    # whole point of the bulk call is quota, and a number nobody can see is a
+    # claim nobody can check.
     in_bulk: int = 0
+    slices: int = 0
     errors: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -66,7 +68,10 @@ class IngestReport:
             f"{self.highlights} highlight(s)",
         ]
         if self.in_bulk:
-            parts.append(f"{self.in_bulk} of them in one call")
+            parts.append(
+                f"{self.in_bulk} of them in {self.slices or 1} call(s)"
+                if self.slices != 1 else f"{self.in_bulk} of them in one call"
+            )
         if self.pages > 1:
             parts.append(f"{self.pages} listing pages")
         if self.too_old:
@@ -96,42 +101,75 @@ def _listed_epoch(entry) -> int | None:
         return None
 
 
-def _bulk_head(
+def _bulk_slices(
     client,
     cfg: Config,
-    listed: list,
-    already: set[str],
+    wanted: list,
     *,
     mode: str | None,
-    refetch: bool,
     report: IngestReport,
+    cancel: CancelToken,
 ) -> dict[str, Match]:
-    """Buy the newest unknown matches in one call instead of one call each.
+    """Buy the window a map at a time instead of a match at a time.
 
-    `/v4/matches` returns the ten most recent matches in full for a single
-    point, where ten `match_detail` calls cost eleven. It only reaches the
-    ten most recent, and it filters by mode exactly as the listing does, so
-    the matches it can answer for are the head of the walk we just did.
+    `/v4/matches` returns up to ten matches in full - roster, rounds, every
+    kill - for a single point, where ten `match_detail` calls cost eleven or
+    more. On its own it reaches only the ten most recent, which bought the
+    head of the walk and left the rest at full price.
 
-    Worth one point only when it covers at least two of them: for a single
-    new match it is the same one call either way, and a scan with nothing
-    new should spend nothing at all. A failure here is not an error - every
-    match it would have covered simply costs its own call, as before.
+    Adding the map filter is what turns it into a window. The filter is
+    applied before the ten are counted, so every map answers with its own ten
+    most recent: measured on 2026-11-22, `Razor#D4C`'s Lotus slice reached 5
+    November where the unfiltered call stopped at the 18th. A fortnight is
+    spread over eight or nine maps, so eight or nine points buy what used to
+    cost ninety - and the quota sleep that used to sit in front of every scan
+    stops happening at all.
+
+    The listing we have already paid for says which map each match was on, so
+    nothing here is guessed: a map is asked about only when the window holds
+    matches on it, and only when it holds at least two, because one match
+    costs the same single call either way.
+
+    What a slice cannot reach is the eleventh match on one map inside the
+    window. Those simply stay missing from the answer and the caller fetches
+    them one at a time, exactly as before.
     """
-    head = listed[:BULK_SIZE]
-    need = {e.meta.id for e in head if refetch or e.meta.id not in already}
-    if len(need) < 2:
-        return {}
+    by_map: dict[str, list[str]] = {}
+    for entry in wanted:
+        # Read defensively for the same reason `_listed_epoch` is: a field
+        # that moves or vanishes must cost this scan a slower ingest, never
+        # a missing match. No map means no slice, and a call of its own.
+        name = (getattr(entry.meta, "map_name", None) or "").strip()
+        if name:
+            by_map.setdefault(name, []).append(entry.meta.id)
 
-    try:
-        batch = client.recent_matches(
-            cfg.riot_name, cfg.riot_tag, cfg.region, mode=mode, size=BULK_SIZE
-        )
-    except HenrikError as exc:
-        log.info("The bulk answer did not come; falling back to one call each (%s)", exc)
-        return {}
+    need = {e.meta.id for e in wanted}
+    out: dict[str, Match] = {}
+    # Busiest map first: if anything stops the walk early, the call that
+    # bought the most matches has already been made.
+    for map_name, ids in sorted(by_map.items(), key=lambda kv: -len(kv[1])):
+        if len(ids) < 2:
+            continue
+        if all(mid in out for mid in ids):
+            continue
+        cancel.check()
+        try:
+            batch = client.recent_matches(
+                cfg.riot_name, cfg.riot_tag, cfg.region,
+                mode=mode, size=BULK_SIZE, map_name=map_name,
+            )
+        except HenrikError as exc:
+            # Not an error: every match this would have covered falls back to
+            # a call of its own, which is what the whole window used to cost.
+            log.info("No bulk answer for %s; those matches cost a call each (%s)",
+                     map_name, exc)
+            continue
+        report.slices += 1
+        for match in batch:
+            mid = match.metadata.match_id
+            if mid in need:
+                out[mid] = match
 
-    out = {m.metadata.match_id: m for m in batch if m.metadata.match_id in need}
     report.in_bulk = len(out)
     return out
 
@@ -489,8 +527,22 @@ def ingest(
                 cancel=cancel,
             )
             report.seen = len(listed)
-            in_bulk = _bulk_head(client, cfg, listed, already, mode=mode,
-                                 refetch=refetch, report=report)
+
+            # Which matches this run actually has to buy, decided before
+            # anything is bought. The slices are chosen from exactly this
+            # list, so a map is never asked about for the sake of matches
+            # that are already on disk or already out of the window.
+            wanted = []
+            for entry in listed:
+                if entry.meta.id in already and not refetch:
+                    continue
+                if since_epoch is not None:
+                    when = _listed_epoch(entry)
+                    if when is not None and when < since_epoch:
+                        continue
+                wanted.append(entry)
+            in_bulk = _bulk_slices(client, cfg, wanted, mode=mode,
+                                   report=report, cancel=cancel)
 
             for entry in listed:
                 # Between matches, not inside one: a half-written match is

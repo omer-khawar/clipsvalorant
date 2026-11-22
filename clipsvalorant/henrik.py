@@ -299,6 +299,7 @@ class HenrikClient:
         *,
         mode: str | None = "competitive",
         size: int = BULK_SIZE,
+        map_name: str | None = None,
     ) -> list[Match]:
         """GET /valorant/v4/matches/{affinity}/{platform}/{name}/{tag}
 
@@ -309,12 +310,21 @@ class HenrikClient:
         eleven. That is the difference between a forty-match scan sleeping
         out two windows and not sleeping at all.
 
-        It reaches only the ten most recent, and `page` is accepted and
-        ignored, so it supplements the listing walk rather than replacing it.
+        `page` is accepted and ignored, so on its own this reaches only the
+        ten most recent. `map_name` is what turns that from a head into a
+        window. The filter is applied before the ten are counted, so each map
+        answers with its own ten most recent and the slices barely overlap -
+        measured on 2026-11-22, `Razor#D4C` returned ten Lotus matches
+        reaching back to 5 November where the unfiltered call reached only to
+        the 18th, and the two answers shared three ids. A fortnight is
+        therefore one point per map played rather than one and a half per
+        match, which is the whole of this project's ingest cost.
         """
         params: dict[str, Any] = {"size": max(1, min(BULK_SIZE, size))}
         if mode:
             params["mode"] = mode
+        if map_name:
+            params["map"] = map_name
         try:
             payload = self._get(f"/valorant/v4/matches/{region}/pc/{name}/{tag}", params)
         except HenrikError as exc:
