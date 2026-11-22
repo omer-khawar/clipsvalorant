@@ -18,7 +18,7 @@ from pathlib import Path
 from clipsvalorant import vision
 from clipsvalorant.vision import FrameRead, TextBox, normalise, wanted_names
 from clipsvalorant.watch import (
-    CERTAIN_NAMES, KILLFEED_FIRST, MAX_FRAMES, Watched, end_anchors,
+    CERTAIN_NAMES, KILLFEED_FIRST, MAX_FRAMES, NOTHING_BY, Watched, end_anchors,
     sample_offsets, watch,
 )
 
@@ -215,16 +215,46 @@ def test_a_killfeed_that_is_nearly_there_is_not_interrupted():
     assert 1125.0 not in asked, "the scoreboard crowded out the frame that settled it"
 
 
-def test_a_rejected_candidate_is_never_charged_for_the_scoreboard():
-    """The anchors displace killfeed frames, they are never spent on top of
-    them. Nearly every candidate is the wrong person, so this is the case that
-    decides whether a scan got slower, and it must cost exactly what it did."""
+def test_a_broadcast_showing_nothing_stops_rather_than_spending_the_budget():
+    """The anchors displace killfeed frames and are never spent on top of
+    them, and a broadcast with nothing on it stops before the budget runs out.
+
+    Nearly every candidate is the wrong person, so this is the case that
+    decides what a scan costs. Measured 2026-11-22 by replaying all 104
+    broadcasts this project has opened, off the frames already on disk and in
+    the order they were sampled: every one of the fourteen that ever
+    confirmed gave up its first lobby name on frame one or frame two, eleven
+    on the first. So four frames with nothing at all on them is double the
+    worst case ever seen, and stopping there saves 420 frames of 1,024 while
+    losing no confirmation - `saw_nothing` already calls this rejected at
+    three frames, so the verdict is the one it always reached."""
     names = wanted_names([(n, False) for n in ("alpha", "bravo", "charlie", "delta")])
     reader, frames, asked = _driver({})
     seen = watch(reader, frames, "v1", 0.0, _KILLS, names, **_TAIL)
     assert not seen.certain
-    assert seen.frames_read == MAX_FRAMES
-    assert len(asked) == MAX_FRAMES
+    assert seen.frames_read == NOTHING_BY
+    assert len(asked) == NOTHING_BY
+    assert seen.saw_nothing, "the verdict must be the one the full budget reached"
+
+
+def test_a_broadcast_showing_valorant_keeps_reading_past_the_stop():
+    """`other_valorant` is the rule that caught NeonQuin and withdraws a
+    wrong alias, and it may not fire until five frames with three of them
+    plainly Valorant. Stopping early must never be the reason a bad alias
+    survives, so Valorant on screen counts as a reason to keep looking."""
+    names = wanted_names([(n, False) for n in ("alpha", "bravo", "charlie", "delta")])
+    # No lobby name anywhere, but the screen is unmistakably Valorant.
+    reader, frames, asked = _driver({})
+
+    class Valorant:
+        available = True
+
+        def read(self, path):
+            return _frame(("COMBAT REPORT", 10.0, 300.0))
+
+    seen = watch(Valorant(), frames, "v1", 0.0, _KILLS, names, **_TAIL)
+    assert seen.frames_read > NOTHING_BY, "a Valorant broadcast was cut short"
+    assert seen.other_valorant, "the rule that drops a wrong alias never fired"
 
 
 def test_a_broadcast_with_no_video_is_abandoned_not_sampled_to_the_end():

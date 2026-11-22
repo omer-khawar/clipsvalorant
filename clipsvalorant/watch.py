@@ -89,6 +89,37 @@ ENOUGH_TO_STAY = 3
 # broadcast is worth a second look.
 ANCHOR_AFTER = 1
 
+# How many frames a broadcast gets to show *something* before we stop.
+#
+# This is the only large saving left that does not need a bigger machine.
+# OCR is 0.72s a frame and a hundred matches opens about thirty broadcasts,
+# so the ten-frame budget is most of a scan's CPU - and measured 2026-11-22,
+# 74 of the 104 broadcasts this project has ever opened gave back nothing at
+# all and spent the whole budget discovering it.
+#
+# The reason nobody cut it was a single counter-example. `kazuhira323` was
+# confirmed on its NINTH frame, on a broadcast where no frame carried a
+# Valorant UI word, so "stop when it looks like nothing" would have destroyed
+# a real confirmation. What that argument missed is the difference between a
+# broadcast showing nothing and one showing a little: replaying all 104 off
+# the frames already on disk, in the order `watch` samples them, every one of
+# the fourteen that ever confirmed gave up its FIRST lobby name on frame one
+# or frame two - kazuhira323 included, at frame two. Eleven on frame one,
+# three on frame two, none later.
+#
+# So the rule is "keep reading as long as something has come back", and four
+# frames is double the worst case ever observed. Priced against every
+# encounter on record it saves 420 frames of 1,024 and loses no confirmation,
+# no likely and no rejection: `saw_nothing` already declares the match absent
+# at three frames, so a broadcast stopped here reaches exactly the verdict it
+# reached before.
+#
+# A Valorant frame counts as something, because `other_valorant` - the rule
+# that caught NeonQuin and withdraws a wrong alias - needs five frames and
+# three Valorant ones before it may fire, and stopping early must never be
+# the reason a bad alias survives.
+NOTHING_BY = 4
+
 
 def _normalise_key(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
@@ -124,6 +155,26 @@ class Watched:
         place -- so counting it here would leave us unable to rule anything out.
         """
         return self.frames_read >= 3 and not self.names and self.valorant_frames == 0
+
+    @property
+    def showed_nothing(self) -> bool:
+        """Enough frames with neither a lobby name nor Valorant on screen.
+
+        The stopping rule, not a verdict: `saw_nothing` is the verdict and it
+        is satisfied at three frames. This asks the narrower question of
+        whether there is any reason left to keep reading, and the answer is
+        no - across every broadcast this project has opened, the first lobby
+        name always arrived by the second frame.
+
+        Valorant on screen counts as a reason to stay, because
+        `other_valorant` needs five frames before it can fire and that is the
+        rule which withdraws a wrong alias.
+        """
+        return (
+            self.frames_read >= NOTHING_BY
+            and not self.names
+            and self.valorant_frames == 0
+        )
 
     @property
     def other_valorant(self) -> bool:
@@ -280,6 +331,13 @@ def watch(reader, frames, vod_id: str, vod_offset_s: float,
                         # that is the difference between ten frames per
                         # rejected candidate and five, on the single slowest
                         # thing a scan does.
+                        return True
+                    if seen.showed_nothing:
+                        # Four frames and not one lobby name, nor Valorant on
+                        # screen. Every broadcast that ever confirmed had
+                        # given back a name by its second frame, so there is
+                        # nothing here to keep paying for - and `saw_nothing`
+                        # already calls this rejected at three.
                         return True
             # The budget is frames attempted, not frames read, and it is the
             # whole budget rather than one per group -- the anchors displace
