@@ -66,9 +66,30 @@ MIN_OVERLAP = 0.6
 # Requiring an exact name match was how CocaPup#slay -> twitch.tv/cocapuppy was
 # missed entirely: the VOD was titled "short valo stream!!" and covered the whole
 # match, but no candidate was ever created, so no evidence was ever weighed.
-# The cap is only about cost - a 4-character Riot ID like "Nuke" resembles
-# hundreds of channels, and each one costs a /videos call.
-MIN_PREFIX_LEN = 5
+# The floor is only about cost - a 4-character Riot ID like "Nuke" resembles
+# hundreds of channels, and each one costs a /videos call. Those calls are
+# 3,243 of a hundred-match scan's 4,336 Twitch requests, so this constant
+# and MAX_PREFIX_CANDIDATES between them set both the wall clock and the
+# recall ceiling.
+#
+# They had only ever been moved one at a time and judged on one of those two
+# axes. Measured 2026-11-22 over the whole surface - every distinct lobby
+# name in aliii#2008's fortnight for the cost, every name/channel tie this
+# project has ever made for the recall - 6 is the one move that is free:
+# 2,423 listings against 2,949 at 5, a fifth fewer, with the same 11 of 14
+# confirmed ties and the same 7 of 7 likely. Nothing shown on the page
+# changes; the single difference is one unconfirmed tie, and unconfirmed is
+# never shown.
+#
+# 6 is exactly the edge and has no slack. HENKYY -> henkyyyval turns on
+# a six-character name, so 7 would cost a confirmation. Going the other way
+# is worse than it looks: 3 recovers vae, yay and Liv, the three-character
+# ties that nothing can reach now, but only alongside a cap high enough to
+# cost 238% more listings, because a short name resembles a great many
+# channels. Lowering the cap instead costs reduxx -> reduxxval at four,
+# which is two of the thirty-one matches this project has ever shown a
+# streamer in.
+MIN_PREFIX_LEN = 6
 
 # Twitch lookups run this many at a time. They are round trips, not work:
 # the process is idle waiting for each one, and a lobby needs one name

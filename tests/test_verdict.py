@@ -296,6 +296,31 @@ def test_the_clip_pool_uses_the_same_name_bar_as_the_name_search():
     assert _prefix_related("CocaPup", "cocapuppy", min_len=MIN_PREFIX_LEN)
 
 
+def test_six_characters_is_the_shortest_name_that_can_still_be_a_candidate():
+    """The floor sits on an edge with no slack, so it is pinned here.
+
+    Broadcast listings are 3,243 of a hundred-match scan's 4,336 Twitch
+    requests, and this constant is most of what decides how many there are:
+    measured over every distinct lobby name in aliii#2008's fortnight, 6
+    buys a fifth fewer listings than 5 and reaches exactly the same 11 of 14
+    confirmed ties and 7 of 7 likely ones.
+
+    What makes it an edge rather than a setting is HENKYY. Its channel,
+    henkyyyval, is tied to it by a six-character name and nothing else, so a
+    floor of 7 would cost a confirmation outright - and the frames behind
+    that one are the broadcast where four lobby names were read off screens
+    carrying no Valorant UI word at all, which is the evidence this whole
+    funnel exists to reach.
+    """
+    assert MIN_PREFIX_LEN == 6
+    assert _prefix_related("HENKYY", "henkyyyval", min_len=MIN_PREFIX_LEN)
+    assert not _prefix_related("HENKYY", "henkyyyval", min_len=7)
+    # Five characters no longer buy a prefix path. Curry#2622 ->
+    # curryocorre is the shape being dropped, and it never reached better
+    # than unconfirmed, which the page does not show.
+    assert not _prefix_related("Curry", "curryocorre", min_len=MIN_PREFIX_LEN)
+
+
 def test_a_channel_from_the_clip_pool_needs_five_characters_to_be_tied_to_a_player():
     """The regression in one call, with nothing else in the lobby to decide it."""
     from clipsvalorant import db
