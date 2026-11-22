@@ -33,6 +33,7 @@ import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
@@ -40,7 +41,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from clipsvalorant import calibrate, db
-from clipsvalorant.cancel import CancelToken, NullToken
+from clipsvalorant.cancel import Cancelled, CancelToken, NullToken
 from clipsvalorant.config import Config
 from clipsvalorant.models import Match, Player
 from clipsvalorant.twitch import TwitchClient, Vod
@@ -434,6 +435,13 @@ class ResolveReport:
     # most-made request in the program, so these two are worth seeing apart.
     listings_read: int = 0
     listings_known: int = 0
+    # Listings this scan already had in hand because an earlier match in the
+    # same scan needed the same channel. Counted apart from `listings_known`,
+    # which is the channel being known to have no archive at all: one is a
+    # question answered off disk, the other is a question asked twice.
+    listings_reused: int = 0
+    searches_read: int = 0
+    searches_known: int = 0
     frames_read: int = 0
     calibrated: int = 0
     uncalibrated: int = 0
@@ -481,6 +489,8 @@ class ResolveReport:
             + (f"{self.listings_read} broadcast listing(s), " if self.listings_read else "")
             + (f"{self.listings_known} channel(s) known to have none, "
                if self.listings_known else "")
+            + (f"{self.listings_reused} listing(s) already in hand, "
+               if self.listings_reused else "")
             + (f"{self.frames_read} VOD frame(s) read, " if self.frames_read else "")
             + (f"{self.aliases_dropped} earlier tie(s) withdrawn, "
                if self.aliases_dropped else "")
@@ -880,7 +890,126 @@ def _prefetch_videos(
             # nothing there".
             if isinstance(got, list):
                 _remember_archive_state(conn, cid, bool(got))
+                # Written here, once per channel, rather than once per
+                # candidate holding it. The same listing used to be walked
+                # again for every player it was a candidate for.
+                for vod in got:
+                    _remember_vod(conn, vod)
     return out
+
+
+class Lookups:
+    """One scan's memory of what Twitch has already been asked.
+
+    A scan asks the same questions over and over. The same lobby-mate turns
+    up in several matches, and a name search returns the same established
+    streamer in most of them, so the same channel is asked for its broadcast
+    listing again and again. Measured on a cold fourteen-day scan of
+    Razor#D4C on 2026-11-22: 1,191 listing calls covering 920 distinct
+    channels, one channel listed 29 separate times, and 333 name searches
+    covering 225 distinct names.
+
+    None of those answers can change during one scan, and two of them cannot
+    change in a way that matters at all. A broadcast listing taken now is a
+    complete answer about every match that had already finished when it was
+    taken, because a VOD comes into being with the broadcast it records and
+    is never added retroactively - the same argument `_no_archive_before`
+    rests on, applied to the whole listing rather than only to its absence.
+
+    So each question is asked once and the answer is held for the scan. The
+    verdicts are unchanged by construction: this hands back exactly what the
+    call would have returned.
+    """
+
+    __slots__ = ("client", "_searches", "_listings", "_bios", "_lock", "report")
+
+    def __init__(self, client: TwitchClient, report: ResolveReport) -> None:
+        self.client = client
+        self.report = report
+        self._searches: dict[str, list[dict] | str] = {}
+        self._listings: dict[str, list[Vod] | str] = {}
+        self._bios: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    # ---- Layer 1 -------------------------------------------------------
+
+    def search(self, names: list[str]) -> dict[str, list[dict] | str]:
+        """Twitch's channel search for each of these names, asked once each.
+
+        Keyed on the name as Twitch sees it, so two players whose names
+        differ only in case or punctuation are one question.
+        """
+        want: list[str] = []
+        for name in names:
+            key = normalise(name)
+            if key and key not in self._searches and name not in want:
+                want.append(name)
+        if want:
+            with ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(want))) as pool:
+                jobs = {pool.submit(self.client.search_channels, n, limit=40): n
+                        for n in want}
+                for job, name in jobs.items():
+                    try:
+                        self._searches[normalise(name)] = job.result()
+                    except Exception as exc:
+                        self._searches[normalise(name)] = str(exc)
+            self.report.searches_read += len(want)
+        out: dict[str, list[dict] | str] = {}
+        for name in names:
+            got = self._searches.get(normalise(name))
+            if got is not None:
+                out[name] = got
+        self.report.searches_known += len(names) - len(want)
+        return out
+
+    # ---- the broadcast listing ------------------------------------------
+
+    def listings(
+        self, channel_ids: set[str], conn: sqlite3.Connection, match_end: int
+    ) -> dict[str, list[Vod] | str]:
+        """Each channel's broadcasts, asked once per scan rather than per match."""
+        fresh = {cid for cid in channel_ids if cid not in self._listings}
+        if fresh:
+            self._listings.update(
+                _prefetch_videos(self.client, fresh, self.report, conn, match_end)
+            )
+        self.report.listings_reused += len(channel_ids) - len(fresh)
+        return {cid: self._listings[cid] for cid in channel_ids
+                if cid in self._listings}
+
+    # ---- Layer 3 --------------------------------------------------------
+
+    def bios(self, channel_ids: list[str], conn: sqlite3.Connection) -> dict[str, str]:
+        """Channel bios, a hundred at a time and never twice.
+
+        /helix/users takes a hundred ids per request, and this used to be
+        called with one. A lobby of forty candidates was forty round trips
+        where it is now one, and across a scan the same channels are already
+        in hand.
+        """
+        want = [cid for cid in dict.fromkeys(channel_ids)
+                if cid and cid not in self._bios]
+        if want:
+            stored = _fresh_bios(conn, want)
+            self._bios.update(stored)
+            self.report.bios_cached += len(stored)
+            fetch = [cid for cid in want if cid not in stored]
+            for start in range(0, len(fetch), 100):
+                chunk = fetch[start:start + 100]
+                try:
+                    for user in self.client.users(ids=chunk):
+                        _remember_channel(conn, user)
+                        self._bios[user["id"]] = user.get("description") or ""
+                except Exception as exc:
+                    self.report.errors.append(f"bios failed: {exc}")
+                    break
+                # A channel the answer left out has no bio to read, and
+                # asking again later in the same scan would cost the same
+                # call for the same silence.
+                for cid in chunk:
+                    self._bios.setdefault(cid, "")
+            self.report.bios_read += len(fetch)
+        return {cid: self._bios[cid] for cid in channel_ids if cid in self._bios}
 
 
 def gather_evidence(
@@ -893,6 +1022,7 @@ def gather_evidence(
     game_id: str | None,
     report: ResolveReport,
     listings: dict[str, list[Vod] | str] | None = None,
+    lookups: "Lookups | None" = None,
 ) -> None:
     """Fill in cand.evidence: find a covering VOD, then ask what was on screen.
 
@@ -913,8 +1043,8 @@ def gather_evidence(
         except Exception as exc:
             report.errors.append(f"{cand.channel_login}: videos failed: {exc}")
             return
-    for vod in vods:
-        _remember_vod(conn, vod)
+        for vod in vods:
+            _remember_vod(conn, vod)
 
     # The best broadcast is simply the one holding the most of the match.
     ev.match_len_s = max(end - start, 0)
@@ -935,19 +1065,27 @@ def gather_evidence(
     ev.title_says_other_game = other_game
 
     # Layer 3 - does the channel publish a Riot ID anywhere we can read?
+    # The bio arrives in a batch of a hundred rather than a call of its own:
+    # it used to be one request per candidate, in a row, which on a lobby of
+    # forty candidates was forty round trips spent waiting.
     texts = [v.title for v in vods[:20]]
-    try:
-        for user in client.users(ids=[cand.channel_id]):
-            _remember_channel(conn, user)
-            bio = user.get("description") or ""
-            texts.append(bio)
-            # A bio naming the player in plain words - "I am CocaPup!!" - is the
-            # signal that reaches small streamers, who are never clipped and so
-            # can never satisfy the clip test however long we wait.
-            if bio_names(bio, cand.player.name):
-                ev.bio_names_player = True
-    except Exception as exc:
-        report.errors.append(f"{cand.channel_login}: users failed: {exc}")
+    bio: str | None = None
+    if lookups is not None:
+        bio = lookups.bios([cand.channel_id], conn).get(cand.channel_id)
+    if bio is None:
+        try:
+            for user in client.users(ids=[cand.channel_id]):
+                _remember_channel(conn, user)
+                bio = user.get("description") or ""
+        except Exception as exc:
+            report.errors.append(f"{cand.channel_login}: users failed: {exc}")
+    if bio is not None:
+        texts.append(bio)
+        # A bio naming the player in plain words - "I am CocaPup!!" - is the
+        # signal that reaches small streamers, who are never clipped and so
+        # can never satisfy the clip test however long we wait.
+        if bio_names(bio, cand.player.name):
+            ev.bio_names_player = True
     found: set[str] = set()
     for text in texts:
         found |= riot_ids_in(text)
@@ -997,6 +1135,7 @@ def clip_derived_candidates(
     end: int,
     game_id: str,
     report: ResolveReport,
+    lookups: "Lookups | None" = None,
 ) -> list[Candidate]:
     """Layer 4 - candidates from clips made during the match window.
 
@@ -1007,6 +1146,7 @@ def clip_derived_candidates(
     """
     if not unresolved:
         return []
+    lookups = lookups if lookups is not None else Lookups(client, report)
     try:
         clips = client.clips_in_window(game_id, _iso(start), _iso(end + 60), limit=500)
     except Exception as exc:
@@ -1036,24 +1176,10 @@ def clip_derived_candidates(
     # after scan, and their bios are already on disk from the first time.
     # Measured on data/ui-d3mur-ari.db: 2,509 of its 3,225 channels had a bio
     # stored while the sixteen-match scan that built it read 2,805 from the API.
-    stored = _fresh_bios(conn, ids)
-    for bid, text in stored.items():
+    for bid, text in lookups.bios(ids, conn).items():
         found = riot_ids_in(text)
         if found:
             bios[bid] = found
-    fetch = [bid for bid in ids if bid not in stored]
-    for start_i in range(0, len(fetch), 100):
-        try:
-            for user in client.users(ids=fetch[start_i:start_i + 100]):
-                _remember_channel(conn, user)
-                found = riot_ids_in(user.get("description") or "")
-                if found:
-                    bios[user["id"]] = found
-        except Exception as exc:
-            report.errors.append(f"clip-pool bios failed: {exc}")
-            break
-    report.bios_read += len(fetch)
-    report.bios_cached += len(stored)
 
     out: list[Candidate] = []
     for bid, login in casters.items():
@@ -1099,7 +1225,13 @@ def resolve_match(
     game_id: str | None = None,
     watcher: "Watcher | None" = None,
     cancel: CancelToken | None = None,
+    lookups: "Lookups | None" = None,
 ) -> None:
+    # A scan builds one of these and hands it to every match, so the same
+    # channel is never listed twice and the same name never searched twice.
+    # Built here when nobody passed one, so a single match still resolves on
+    # its own - which is what the audit path and the CLI do.
+    lookups = lookups if lookups is not None else Lookups(client, report)
     started = match.metadata.started_at
     start = int(
         (started.replace(tzinfo=timezone.utc) if started.tzinfo is None else started).timestamp()
@@ -1269,16 +1401,13 @@ def resolve_match(
     unsearchable: dict[str, str] = {}
     to_search = [p for p in others if not aliases[p.puuid]]
     if to_search:
-        with ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(to_search))) as pool:
-            jobs = {
-                pool.submit(client.search_channels, p.name, limit=40): p
-                for p in to_search
-            }
-            for job, player in jobs.items():
-                try:
-                    searches[player.puuid] = job.result()
-                except Exception as exc:
-                    unsearchable[player.puuid] = str(exc)
+        answers = lookups.search([p.name for p in to_search])
+        for player in to_search:
+            got = answers.get(player.name)
+            if isinstance(got, str):
+                unsearchable[player.puuid] = got
+            elif got is not None:
+                searches[player.puuid] = got
 
     # Built for the whole lobby first, so the broadcast listings they all need
     # can be fetched together rather than one at a time inside the loop.
@@ -1352,10 +1481,14 @@ def resolve_match(
     # name search routinely returns the same big streamer for several
     # players, and the result is handed to gather_evidence rather than
     # fetched again there.
-    listings = _prefetch_videos(
-        client, {c.channel_id for _, cs in per_player for c in cs}, report,
-        conn, end,
-    )
+    everyone = [c for _, cs in per_player for c in cs]
+    listings = lookups.listings({c.channel_id for c in everyone}, conn, end)
+
+    # Every candidate's bio in one request rather than one request each.
+    # /helix/users takes a hundred ids, and this was being called with one:
+    # a lobby of forty candidates was forty round trips in a row, and the
+    # same channels again in the next match.
+    lookups.bios([c.channel_id for c in everyone], conn)
 
     # Evidence first for the whole lobby, because it is what decides which
     # broadcasts are worth opening - and only then are those opened, all at
@@ -1364,8 +1497,8 @@ def resolve_match(
     for _player, candidates in per_player:
         for cand in candidates:
             gather_evidence(client, conn, cand, match, start, end, game_id,
-                            report, listings)
-    open_broadcasts([c for _, cs in per_player for c in cs])
+                            report, listings, lookups)
+    open_broadcasts(everyone)
 
     for player, candidates in per_player:
         for cand in candidates:
@@ -1377,11 +1510,15 @@ def resolve_match(
     # Layer 4 - anyone name matching could not reach.
     if unresolved and game_id:
         late = list(clip_derived_candidates(
-            conn, client, match, unresolved, start, end, game_id, report
+            conn, client, match, unresolved, start, end, game_id, report,
+            lookups,
         ))
+        late_listings = lookups.listings(
+            {c.channel_id for c in late}, conn, end
+        )
         for cand in late:
             gather_evidence(client, conn, cand, match, start, end, game_id,
-                            report)
+                            report, late_listings, lookups)
         open_broadcasts(late)
         for cand in late:
             settle(cand)
@@ -1673,6 +1810,11 @@ def resolve_recent(
             except Exception as exc:
                 report.errors.append(f"game id lookup failed: {exc}")
                 game_id = None
+            # One memory for the whole scan. The same channel was being
+            # asked for its broadcast listing once per match it was a
+            # candidate in - 1,191 calls covering 920 channels on a cold
+            # fourteen-day scan, one channel asked about 29 times.
+            lookups = Lookups(client, report)
             for row in rows:
                 # Checked per match rather than per candidate here, so a
                 # stopped scan leaves whole matches behind it rather than
@@ -1700,14 +1842,34 @@ def resolve_recent(
                     (row["id"],),
                 )
                 conn.commit()
-                resolve_match(conn, client, match, my_puuid=me.puuid, report=report,
-                              game_id=game_id, watcher=watcher, cancel=cancel)
+                try:
+                    resolve_match(conn, client, match, my_puuid=me.puuid,
+                                  report=report, game_id=game_id,
+                                  watcher=watcher, cancel=cancel,
+                                  lookups=lookups)
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    # One match must not cost the rest of the scan. Anything
+                    # this match wrote stays written, it is not stamped as
+                    # finished, and the next match carries on - where this
+                    # used to abort the whole run and leave every match after
+                    # it untouched and looking settled.
+                    report.errors.append(f"{row['id'][:8]}: {exc}")
+                    log.warning("Resolve failed on %s: %s", row["id"], exc,
+                                exc_info=True)
+                    conn.commit()
+                    continue
                 # Only a match that got all the way through is stamped as
-                # resolved. `resolve_attempts` says how often we tried;
-                # `last_resolved_at` says we finished, and `matches_due` reads
-                # them as different questions.
+                # resolved. `resolve_attempts` says how often we started;
+                # `resolve_finished` says how often we got to the end, and
+                # `matches_due` reads them as the different questions they
+                # are. An interrupted start used to count as a look, which
+                # let a host that stops on a timer settle a match nobody had
+                # examined.
                 conn.execute(
-                    "UPDATE match SET last_resolved_at = ? WHERE id = ?",
+                    "UPDATE match SET last_resolved_at = ?, "
+                    "resolve_finished = resolve_finished + 1 WHERE id = ?",
                     (db.utcnow(), row["id"]),
                 )
                 conn.commit()

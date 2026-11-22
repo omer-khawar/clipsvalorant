@@ -34,7 +34,10 @@ def conn(tmp_path):
 
 
 def add_match(conn, mid, *, age_days=0.0, resolved_h_ago=None, attempts=0,
-              highlights=1, confirmed=False):
+              highlights=1, confirmed=False, finished=None):
+    """`finished` is how many of those attempts got to the end. It defaults
+    to all of them, which is what an uninterrupted history looks like; a test
+    about interruption passes the two apart."""
     started = NOW - int(age_days * 86400)
     last = None
     if resolved_h_ago is not None:
@@ -42,8 +45,9 @@ def add_match(conn, mid, *, age_days=0.0, resolved_h_ago=None, attempts=0,
                              time.gmtime(NOW - int(resolved_h_ago * 3600)))
     conn.execute(
         "INSERT INTO match (id, started_at, started_at_epoch, ingested_at, raw_json, "
-        "last_resolved_at, resolve_attempts) VALUES (?,?,?,?,?,?,?)",
-        (mid, "", started, "", "{}", last, attempts),
+        "last_resolved_at, resolve_attempts, resolve_finished) VALUES (?,?,?,?,?,?,?,?)",
+        (mid, "", started, "", "{}", last, attempts,
+         attempts if finished is None else finished),
     )
     for i in range(highlights):
         conn.execute(

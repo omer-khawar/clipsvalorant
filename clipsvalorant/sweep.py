@@ -44,7 +44,17 @@ RETENTION_DAYS = 14
 # How long a match stays worth re-checking, and how often, and how many times.
 RECHECK_DAYS = 4
 RECHECK_INTERVAL_H = 20
+# Looks that got all the way to the end. Five of those and the question is
+# settled: nothing is going to change on the sixth.
 MAX_ATTEMPTS = 5
+# Starts, finished or not. This is the far weaker ceiling, and it is only
+# here to stop a match that kills the scanner every single time from being
+# chosen forever. It has to be larger than MAX_ATTEMPTS, because the common
+# reason a start does not finish has nothing to do with the match: a deploy,
+# or a host that stops the app on a five-minute timer. Reading starts as
+# looks is what let an interruption settle a match nobody had examined -
+# `yrn#wkmts` had 44 of 45 matches started and never finished.
+MAX_STARTS = 12
 
 
 @dataclass
@@ -115,6 +125,7 @@ def matches_due(
     rows = conn.execute(
         """
         SELECT m.id, m.started_at_epoch, m.last_resolved_at, m.resolve_attempts,
+               m.resolve_finished,
                (SELECT COUNT(*) FROM highlight h WHERE h.match_id = m.id) AS highlights,
                (SELECT COUNT(*) FROM encounter e
                  WHERE e.match_id = m.id AND e.verdict = 'confirmed') AS confirmed
@@ -136,7 +147,13 @@ def matches_due(
             # Nothing of yours happened here, so there is nothing to link to.
             settled += 1
             continue
-        if row["confirmed"] or row["resolve_attempts"] >= MAX_ATTEMPTS:
+        # Two different questions, and reading one as the other is what used
+        # to settle a match nobody had looked at. "How often did we get to
+        # the end" is what five is a ceiling on; "how often did we start" is
+        # only a guard against a match that cannot be got through at all.
+        if (row["confirmed"]
+                or row["resolve_finished"] >= MAX_ATTEMPTS
+                or row["resolve_attempts"] >= MAX_STARTS):
             settled += 1
             continue
         if row["last_resolved_at"] is None:

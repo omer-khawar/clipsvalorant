@@ -19,8 +19,11 @@ from clipsvalorant.twitch import Vod
 
 
 def _hit(login, channel_id=None):
+    """One row of /search/channels, which carries no bio - only /helix/users
+    does. Modelled exactly, because a search hit that looked like it had read
+    a bio would stop the bio ever being read."""
     return {"id": channel_id or f"id-{login}", "broadcaster_login": login,
-            "display_name": login, "description": ""}
+            "display_name": login}
 
 
 class FakeTwitch:
@@ -91,9 +94,11 @@ def resolved(cfg, sample_match):
                       region=cfg.region)
         conn.commit()
 
-    def run(twitch, **kwargs):
+    def run(twitch, *, report=None, **kwargs):
+        """`report` is passed in by the tests that run two matches over one
+        scan's memory, because what those assert on accumulates across both."""
         from clipsvalorant.resolve import ResolveReport
-        report = ResolveReport()
+        report = report if report is not None else ResolveReport()
         kwargs.setdefault("watcher", None)
         kwargs.setdefault("game_id", None)
         with db.session(cfg.db_path) as conn:
@@ -387,7 +392,7 @@ class _StubTwitch:
         return "valorant"
 
 
-def _one_match(cfg, payload):
+def _one_match(cfg, payload, match_id=None):
     """One real match on disk, never looked at, ready to be resolved."""
     import json
 
@@ -395,7 +400,7 @@ def _one_match(cfg, payload):
         conn.execute(
             "INSERT INTO match (id, started_at, started_at_epoch, ingested_at, "
             "raw_json) VALUES (?,?,?,?,?)",
-            (MATCH_ID, "", STARTED, "", json.dumps(payload["data"])),
+            (match_id or MATCH_ID, "", STARTED, "", json.dumps(payload["data"])),
         )
         conn.commit()
 
@@ -403,9 +408,15 @@ def _one_match(cfg, payload):
 def _bookkeeping(cfg):
     with db.session(cfg.db_path) as conn:
         row = conn.execute(
-            "SELECT last_resolved_at, resolve_attempts FROM match"
+            "SELECT last_resolved_at, resolve_attempts, resolve_finished FROM match"
         ).fetchone()
     return row["last_resolved_at"], row["resolve_attempts"]
+
+
+def _finished(cfg):
+    with db.session(cfg.db_path) as conn:
+        return conn.execute(
+            "SELECT resolve_finished AS n FROM match").fetchone()["n"]
 
 
 @pytest.fixture()
@@ -442,40 +453,71 @@ def test_the_attempt_is_recorded_before_the_work_not_after(loop, monkeypatch):
 def test_an_interrupted_match_keeps_its_attempt_but_no_resolved_stamp(
     loop, monkeypatch
 ):
-    """`resolve_attempts` answers "how often did we try" and
-    `last_resolved_at` answers "did we get to the end". A match killed
-    part-way has to say yes to the first and no to the second, or the
-    due-list cannot tell a match nobody has looked at from one that defeats
-    every run it meets."""
+    """`resolve_attempts` answers "how often did we start",
+    `resolve_finished` answers "how often did we get to the end", and
+    `last_resolved_at` answers "did we ever". A match killed part-way has to
+    say yes to the first and no to the others, or the due-list cannot tell a
+    match nobody has looked at from one that defeats every run it meets."""
     from clipsvalorant import resolve as resolve_mod
 
     def die(*a, **k):
         raise RuntimeError("the host stopped")
 
     monkeypatch.setattr(resolve_mod, "resolve_match", die)
-    with pytest.raises(RuntimeError):
-        resolve_mod.resolve_recent(loop, limit=5, watch_vods=False)
+    resolve_mod.resolve_recent(loop, limit=5, watch_vods=False)
 
     stamped, attempts = _bookkeeping(loop)
     assert attempts == 1, "an interrupted match left no record of the attempt"
     assert stamped is None, "a match that never finished was stamped resolved"
+    assert _finished(loop) == 0, "an interrupted start was counted as a look"
+
+
+def test_one_match_failing_does_not_cost_the_rest_of_the_scan(loop, monkeypatch,
+                                                              sample_payload):
+    """A scan is a few dozen matches and anything can go wrong in one of
+    them. Letting that escape aborts the run, so every match behind it is
+    never reached - and they all still look settled afterwards, because the
+    thing that would have marked them due is the look they never got."""
+    from clipsvalorant import resolve as resolve_mod
+
+    seen: list[str] = []
+
+    def one_bad(conn, client, match, **kwargs):
+        seen.append(match.id)
+        if len(seen) == 1:
+            raise RuntimeError("that one went wrong")
+
+    _one_match(loop, sample_payload, match_id="second-match")
+    monkeypatch.setattr(resolve_mod, "resolve_match", one_bad)
+    report = resolve_mod.resolve_recent(loop, limit=5, watch_vods=False)
+
+    assert len(seen) == 2, "the scan stopped at the match that failed"
+    assert any("went wrong" in e for e in report.errors)
 
 
 def test_a_match_that_defeats_every_run_is_eventually_left_alone(loop, monkeypatch):
-    """MAX_ATTEMPTS has to be a ceiling on being interrupted and not only on
-    failing. Without that, one match too slow to finish inside the window
-    blocks everything behind it: every resumed scan picks it first, dies in
-    the same place, and no later match is ever reached."""
+    """There still has to be a ceiling on being interrupted, or one match too
+    slow to finish inside the window blocks everything behind it: every
+    resumed scan picks it first, dies in the same place, and no later match
+    is ever reached. It is simply a much weaker ceiling than the one on real
+    looks, because the usual reason a start does not finish - a deploy, a
+    host that stops on a timer - says nothing about the match."""
     from clipsvalorant import resolve as resolve_mod
-    from clipsvalorant.sweep import MAX_ATTEMPTS, matches_due
+    from clipsvalorant.sweep import MAX_ATTEMPTS, MAX_STARTS, matches_due
 
     monkeypatch.setattr(resolve_mod, "resolve_match",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cut off")))
 
-    for _ in range(MAX_ATTEMPTS):
-        with pytest.raises(RuntimeError):
-            resolve_mod.resolve_recent(loop, limit=5, watch_vods=False)
+    assert MAX_STARTS > MAX_ATTEMPTS
 
+    for _ in range(MAX_ATTEMPTS):
+        resolve_mod.resolve_recent(loop, limit=5, watch_vods=False)
+    with db.session(loop.db_path) as conn:
+        due, _, _ = matches_due(conn, need_highlight=False)
+    assert due, "being interrupted five times settled a match nobody examined"
+
+    for _ in range(MAX_STARTS - MAX_ATTEMPTS):
+        resolve_mod.resolve_recent(loop, limit=5, watch_vods=False)
     with db.session(loop.db_path) as conn:
         due, _, _ = matches_due(conn, need_highlight=False)
     assert due == [], "a match that can never finish is still being retried"
@@ -499,3 +541,101 @@ def test_a_match_that_finishes_is_stamped_and_then_skipped(loop, monkeypatch):
         due, _, settled = matches_due(conn, need_highlight=False)
     assert due == [], "a match resolved a moment ago was offered up again"
     assert settled == 1
+
+
+# ------------------------------------- what the scan only has to ask once
+
+def test_a_channel_is_listed_once_for_the_whole_scan(resolved, sample_match):
+    """The measurement that made this worth doing. A cold fourteen-day scan
+    of Razor#D4C made 1,191 broadcast-listing calls covering 920 distinct
+    channels, and asked about one channel 29 separate times - once per match
+    it was a candidate in. A listing cannot change inside one scan, and a
+    listing taken now is a complete answer about any match that has already
+    finished, so the second match must spend nothing."""
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    tw = FakeTwitch()
+    report = ResolveReport()
+    shared = Lookups(tw, report)
+
+    resolved(tw, lookups=shared, report=report)
+    first = len(tw.videos_calls)
+    assert first > 0, "the first match listed nothing"
+
+    # The same lobby again, which is what a five-stack's evening looks like.
+    resolved(tw, lookups=shared, report=report)
+
+    assert len(tw.videos_calls) == first, "the second match listed them again"
+    assert report.listings_reused >= first
+
+
+def test_a_name_is_searched_once_for_the_whole_scan(resolved, sample_match):
+    """333 name searches covered 225 distinct names on that same scan. A
+    lobby-mate who turns up in four matches is one question, not four."""
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    tw = FakeTwitch()
+    report = ResolveReport()
+    shared = Lookups(tw, report)
+
+    resolved(tw, lookups=shared, report=report)
+    first = len(tw.searched)
+    assert first > 0
+
+    resolved(tw, lookups=shared, report=report)
+    assert len(tw.searched) == first, "the second match searched the names again"
+
+
+def test_a_failed_search_is_still_reported_in_a_later_match(resolved, sample_match):
+    """Remembering an answer must not swallow it. "We could not look" has to
+    keep arriving as an error every match it affects, or a scan quietly
+    reports a lobby it never managed to search."""
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    others = [p for p in sample_match.players if p.puuid != resolved.me.puuid]
+    doomed = others[0].name
+    tw = FakeTwitch(search_fails={doomed})
+    report = ResolveReport()
+    shared = Lookups(tw, report)
+
+    resolved(tw, lookups=shared, report=report)
+    resolved(tw, lookups=shared, report=report)
+
+    failures = [e for e in report.errors if doomed in e and "search failed" in e]
+    assert len(failures) == 2, "the second match did not say it could not look"
+    assert tw.searched.count(doomed) == 1, "and it should not have asked twice"
+
+
+def test_bios_arrive_in_one_request_not_one_each(resolved, sample_match):
+    """/helix/users takes a hundred ids and was being called with one, so a
+    lobby of forty candidates was forty round trips in a row."""
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    class Bios(FakeTwitch):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.user_calls: list[int] = []
+
+        def search_channels(self, name, *, limit=20):
+            self._enter()
+            try:
+                with self._lock:
+                    self.searched.append(name)
+                # A distinct channel per player, so there is something to batch.
+                return [_hit(name.lower(), f"id-{name.lower()}")]
+            finally:
+                self._leave()
+
+        def users(self, *, logins=None, ids=None):
+            with self._lock:
+                self.user_calls.append(len(ids or []))
+            return [{"id": cid, "broadcaster_login": "x", "display_name": "x",
+                     "description": ""} for cid in (ids or [])]
+
+    tw = Bios()
+    report = ResolveReport()
+    resolved(tw, lookups=Lookups(tw, report), report=report)
+
+    assert tw.user_calls, "nobody's bio was read at all"
+    assert len(tw.user_calls) == 1, f"one call expected, got {tw.user_calls}"
+    assert tw.user_calls[0] > 1, "the batch held a single id"
