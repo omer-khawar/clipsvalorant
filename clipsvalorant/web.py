@@ -979,7 +979,7 @@ def run_search(
     asked for, which is what stops a wide window becoming unbounded API calls.
     """
     from clipsvalorant.ingest import (
-        ingest, ingest_deferred, other_modes)
+        fetch_deferred, ingest, other_modes, store_fetched)
     from clipsvalorant.resolve import resolve_recent, restate_verdicts
     from clipsvalorant.sweep import matches_due
     from clipsvalorant.henrik import HenrikClient, HenrikError
@@ -1169,13 +1169,6 @@ def run_search(
         # aliii#2008: 27 such matches, 98s, 73 of them asleep.
         rest: Any = None
         pool: Any = None
-        # Collected as each one is committed, rather than read back out of
-        # the database afterwards. The resolve is holding a connection to
-        # that file and this thread is writing to it, and opening a third -
-        # which runs the schema migration before it can read - answered
-        # "database is locked" and cost 27 matches of a 96-match scan with
-        # nothing but a one-line note to show for it.
-        bought: list[str] = []
         if report.deferred:
             job.note(
                 f"{len(report.deferred)} match(es) are past the reach of a "
@@ -1184,15 +1177,21 @@ def run_search(
             )
             pool = ThreadPoolExecutor(max_workers=1,
                                       thread_name_prefix="ingest-rest")
-            rest = pool.submit(ingest_deferred, acct,
-                               list(report.deferred), cancel=job.token,
-                               on_stored=bought.append)
+            rest = pool.submit(fetch_deferred, acct,
+                               list(report.deferred), cancel=job.token)
 
-        def later() -> list[str]:
-            """Whatever that thread managed to buy, once this scan runs dry."""
+        def later(conn: Any) -> list[str]:
+            """What that thread bought, written on the resolve's connection.
+
+            The connection is the resolve's own because SQLite permits one
+            writer: the thread fetches and holds the matches in memory, and
+            they are stored here, between matches, where nothing else is
+            mid-transaction.
+            """
             if rest is None:
                 return []
-            got = rest.result()
+            matches, got = rest.result()
+            fresh = store_fetched(conn, acct, matches, got)
             if got.failed:
                 # Said rather than swallowed. A match nobody could buy is a
                 # match nobody looked at, and a summary that counts it as
@@ -1205,7 +1204,7 @@ def run_search(
                 job.say(f"! {err}")
             # No matches_due filter needed: every one of these was stored
             # seconds ago and has never been looked at.
-            return list(bought)
+            return fresh
 
         try:
             found = resolve_recent(

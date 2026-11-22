@@ -12,7 +12,6 @@ import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import timezone
-from typing import Callable
 
 from clipsvalorant import db
 from clipsvalorant.cancel import CancelToken, NullToken
@@ -610,65 +609,87 @@ def ingest(
     return report
 
 
-def ingest_deferred(
+def fetch_deferred(
     cfg: Config,
     match_ids: list[str],
     *,
     cancel: CancelToken | None = None,
-    on_stored: Callable[[str], None] | None = None,
-) -> IngestReport:
+) -> tuple[list[Match], IngestReport]:
     """Buy the matches a slice could not reach, off the critical path.
 
-    These are the older matches on a map that was played more than ten times
-    in the window: the slice answers with that map's ten most recent and
-    there is no page two, so each of these costs a detail call. Thirty of
-    them is about fifty points against a thirty-a-minute key, which is two
-    quota windows of waiting - and that waiting is why ingest used to take
-    two minutes before the first broadcast was opened.
+    These are the older matches on a map played more than ten times in the
+    window: the slice answers with that map's ten most recent and there is
+    no page two, so each of these costs a detail call. Thirty of them is
+    about fifty points against a thirty-a-minute key, two quota windows of
+    waiting - and that waiting is why ingest used to take two minutes
+    before the first broadcast was opened.
 
-    It is a separate function rather than a flag because of what the caller
-    does with it: run it on a thread beside the resolve. The two wait on
-    different quotas, HenrikDev here and Twitch there, and the resolve is
-    also where the CPU goes, so the sleeping costs nothing. Each match is
-    committed on its own so that whatever arrives before the resolve runs
-    dry is already there to be picked up.
+    It touches no database, deliberately, and that is the whole design.
+    This runs on a thread beside a resolve, and SQLite permits one writer:
+    a resolve holds its transaction for as long as a match takes to read, a
+    VOD fetch and ten frames of OCR, so a second writer does not wait its
+    turn - it waits out busy_timeout and then raises. Two attempts at this
+    shipped broken before that was believed. Measured the second time: 23
+    of 91 matches silently never checked.
+
+    So the matches come back in memory and `store_fetched` writes them on
+    the caller's own connection, which is the one the resolve already has.
     """
     report = IngestReport(seen=len(match_ids))
     cancel = cancel or NullToken()
+    got: list[Match] = []
     if not match_ids:
-        return report
+        return got, report
 
-    with db.session(cfg.db_path) as conn:
-        with HenrikClient(cfg.henrik_api_key, cancel=cancel) as client:
-            for match_id in match_ids:
-                # Between matches, not inside one: a half-written match is
-                # worse than one more fetch.
-                cancel.check()
-                try:
-                    match = client.match_detail(match_id, cfg.region)
-                    found = persist_match(
-                        conn,
-                        match,
-                        my_name=cfg.riot_name,
-                        my_tag=cfg.riot_tag,
-                        region=cfg.region,
-                        raw=match.raw or None,
-                    )
-                except (HenrikError, LookupError, ValueError) as exc:
-                    report.failed += 1
-                    report.errors.append(f"{match_id}: {exc}")
-                    log.warning("Failed on %s: %s", match_id, exc)
-                    continue
-                conn.commit()
-                report.stored += 1
-                report.highlights += found
-                if on_stored is not None:
-                    try:
-                        on_stored(match_id)
-                    except Exception as exc:  # a progress note is never fatal
-                        log.debug("on_stored raised: %s", exc)
+    with HenrikClient(cfg.henrik_api_key, cancel=cancel) as client:
+        for match_id in match_ids:
+            # Between matches, not inside one: a half-fetched match is
+            # worse than one more call.
+            cancel.check()
+            try:
+                got.append(client.match_detail(match_id, cfg.region))
+            except (HenrikError, LookupError, ValueError) as exc:
+                report.failed += 1
+                report.errors.append(f"{match_id}: {exc}")
+                log.warning("Failed on %s: %s", match_id, exc)
 
-    return report
+    return got, report
+
+
+def store_fetched(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    matches: list[Match],
+    report: IngestReport,
+) -> list[str]:
+    """Write what `fetch_deferred` bought, on a connection already in hand.
+
+    Returns the ids that landed, which is what the resolve then judges. The
+    report is the same object the fetch filled in, so a match that could
+    not be bought and one that could not be stored are counted the same
+    way and neither is mistaken for a match that was looked at.
+    """
+    out: list[str] = []
+    for match in matches:
+        match_id = match.metadata.match_id
+        try:
+            report.highlights += persist_match(
+                conn,
+                match,
+                my_name=cfg.riot_name,
+                my_tag=cfg.riot_tag,
+                region=cfg.region,
+                raw=match.raw or None,
+            )
+        except (LookupError, ValueError, sqlite3.Error) as exc:
+            report.failed += 1
+            report.errors.append(f"{match_id}: {exc}")
+            log.warning("Could not store %s: %s", match_id, exc)
+            continue
+        conn.commit()
+        report.stored += 1
+        out.append(match_id)
+    return out
 
 
 def other_modes(

@@ -665,15 +665,17 @@ def test_nothing_is_deferred_unless_it_is_asked_for(cfg, monkeypatch,
     assert report.stored == count
 
 
-def test_the_deferred_matches_are_bought_and_committed_one_at_a_time(
+def test_the_deferred_matches_are_bought_then_stored_by_their_caller(
         cfg, monkeypatch, sample_payload):
-    """Each one commits on its own because the resolve is reading the
-    database at the same time: whatever has arrived when the scan runs dry
-    is what it gets to judge, and a single commit at the end would mean it
-    got none of them."""
+    """The fetch and the write are separate on purpose.
+
+    SQLite permits one writer, and this fetch runs on a thread beside a
+    resolve that holds its transaction for as long as a match takes to
+    read. So the matches come back in memory and the caller - which already
+    has the connection the resolve is using - is what writes them."""
     from datetime import datetime, timezone
     from clipsvalorant import db
-    from clipsvalorant.ingest import ingest_deferred
+    from clipsvalorant.ingest import fetch_deferred, store_fetched
 
     now = datetime.now(timezone.utc)
     wanted = ["m0", "m1", "m2"]
@@ -683,12 +685,17 @@ def test_the_deferred_matches_are_bought_and_committed_one_at_a_time(
     monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
                         lambda *a, **k: client)
 
-    report = ingest_deferred(cfg, wanted)
+    matches, report = fetch_deferred(cfg, wanted)
 
     assert client.detail_calls == wanted
-    assert report.stored == 3
+    assert len(matches) == 3
+    assert report.stored == 0, "the fetch writes nothing by itself"
+
     with db.session(cfg.db_path) as conn:
+        landed = store_fetched(conn, cfg, matches, report)
         stored = {r["id"] for r in conn.execute("SELECT id FROM match")}
+    assert sorted(landed) == wanted
+    assert report.stored == 3
     assert stored == set(wanted)
 
 
@@ -698,7 +705,7 @@ def test_a_deferred_match_that_cannot_be_bought_is_reported_not_swallowed(
     to survive to the caller, because the one failure mode this project pays
     most for is a scan presenting a subset as the whole answer."""
     from datetime import datetime, timezone
-    from clipsvalorant.ingest import ingest_deferred
+    from clipsvalorant.ingest import fetch_deferred
 
     now = datetime.now(timezone.utc)
     # Only the middle one answers; the others raise from the fake.
@@ -707,9 +714,64 @@ def test_a_deferred_match_that_cannot_be_bought_is_reported_not_swallowed(
     monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
                         lambda *a, **k: client)
 
-    report = ingest_deferred(cfg, ["m0", "m1", "m2"])
+    matches, report = fetch_deferred(cfg, ["m0", "m1", "m2"])
 
-    assert report.stored == 1
+    assert len(matches) == 1
     assert report.failed == 2
     assert report.seen == 3
     assert len(report.errors) == 2
+
+
+def test_deferred_matches_still_arrive_while_a_resolve_holds_the_database(
+        cfg, monkeypatch, sample_payload):
+    """The whole point of the thread is that it runs beside a resolve.
+
+    This is the test the first two attempts at that thread did not have, and
+    both of them shipped broken because of it. A resolve holds its
+    transaction open for as long as a match takes to read - a VOD fetch and
+    ten frames of OCR - so anything writing beside it has to tolerate a
+    write lock being held. The first version opened a db.session, whose
+    init_schema takes a write lock of its own the moment executescript
+    starts; it lost the race, raised "database is locked", and 23 of 91
+    matches were silently never checked.
+
+    So the contract is behavioural: with another connection sitting inside
+    an open write transaction, the deferred matches must still land.
+    """
+    from datetime import datetime, timezone
+    from clipsvalorant import db
+    from clipsvalorant.ingest import fetch_deferred, store_fetched
+
+    now = datetime.now(timezone.utc)
+    wanted = ["m0", "m1"]
+    details = [_bulk_match(sample_payload, mid, now, "Lotus")
+               for mid in wanted]
+    client = _Client([], details=details)
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient",
+                        lambda *a, **k: client)
+
+    with db.session(cfg.db_path):
+        pass
+    # Stand in for the resolve: a connection sitting inside an open write
+    # transaction, exactly as it is while a match's frames are being read.
+    holder = db.connect(cfg.db_path)
+    holder.execute("BEGIN IMMEDIATE")
+    holder.execute(
+        "INSERT INTO riot_account (puuid, name, tag, region, is_me, "
+        "first_seen, last_seen) VALUES ('held','Held','0000','eu',0,'','')"
+    )
+    try:
+        # Must not block or raise: it touches no database at all.
+        matches, report = fetch_deferred(cfg, wanted)
+        assert report.failed == 0, f"a lock cost us matches: {report.errors}"
+        assert len(matches) == 2
+        # And the write goes through the connection that holds the lock,
+        # which is the only writer there is.
+        landed = store_fetched(holder, cfg, matches, report)
+        assert sorted(landed) == wanted
+    finally:
+        holder.close()
+
+    with db.session(cfg.db_path) as conn:
+        stored = {r["id"] for r in conn.execute("SELECT id FROM match")}
+    assert stored == set(wanted)

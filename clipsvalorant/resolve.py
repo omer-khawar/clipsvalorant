@@ -1944,7 +1944,7 @@ def resolve_recent(
     watch_vods: bool = True,
     on_match: Callable[[str, "ResolveReport"], None] | None = None,
     cancel: CancelToken | None = None,
-    more: Callable[[], list[str]] | None = None,
+    more: Callable[[sqlite3.Connection], list[str]] | None = None,
 ) -> ResolveReport:
     """Resolve recent matches, optionally reporting after each one.
 
@@ -1960,6 +1960,12 @@ def resolve_recent(
     judged inside the same scan and against the same Lookups: calling
     resolve_recent a second time would start from an empty memory and
     search every lobby name again.
+
+    It is handed this loop's own connection because SQLite permits one
+    writer and the thread feeding it is running beside a resolve that
+    holds its transaction for as long as a match takes to read. A hook
+    that opened a connection of its own waited out busy_timeout and
+    raised, and 23 of 91 matches went unchecked.
     """
     report = ResolveReport()
     cancel = cancel or NullToken()
@@ -2033,7 +2039,8 @@ def resolve_recent(
                     if more is None or cancel.cancelled:
                         break
                     try:
-                        extra = [m for m in (more() or []) if m not in done]
+                        extra = [m for m in (more(conn) or [])
+                                 if m not in done]
                     except Exception as exc:
                         report.errors.append(f"later matches not read: {exc}")
                         break

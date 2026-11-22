@@ -734,7 +734,7 @@ def test_a_match_that_arrives_late_is_still_judged_in_this_scan(
 
     arrived = []
 
-    def more():
+    def more(conn):
         """Stands in for the ingest thread: the match appears only now."""
         if arrived:
             return []
@@ -787,7 +787,7 @@ def test_the_later_matches_reuse_the_memory_the_scan_already_built(
 
     arrived = []
 
-    def more_once():
+    def more_once(conn):
         if arrived:
             return []
         arrived.append(True)
@@ -817,7 +817,7 @@ def test_a_more_that_fails_does_not_lose_the_scan(cfg, monkeypatch,
     monkeypatch.setattr(resolve_mod, "resolve_match",
                         lambda *a, **k: None)
 
-    def more():
+    def more(conn):
         raise RuntimeError("the ingest thread died")
 
     report = resolve_mod.resolve_recent(
