@@ -341,6 +341,13 @@ plus four names on a scoreboard has never yet produced a false confirmation.
 
 ## 6. What a free host really grants, and which limit binds first
 
+> **Three of this section's conclusions were overturned by deploying to the
+> Machine and measuring there. Read section 8 before using any of it.** What
+> survives is the thread-oversubscription table and the request counting;
+> what does not is the claim that `CLIPS_CPU` helps on Fly, the claim that
+> the five-minute stop was a retired trial artefact, and the assumption that
+> the deployed box had a shared Twitch cache at all.
+
 The standing answer to this was that the CPU barely matters -- "292 OCR
 frames per *entire* scan", so a weak free-tier processor is almost
 irrelevant -- and that the deployed box's seven-times-slower scans were
@@ -547,3 +554,147 @@ and count confirmations and rejections on each side. 3,497 frames at 0.56s is
 about half an hour of CPU, which is cheap for the only question that matters
 -- does any verdict move -- and the answer would be worth 11% of every scan
 either way.
+
+---
+
+## 8. The Machine was deployed to and measured on, and three of the things this file believed were wrong
+
+Section 6 was written off a laptop and an arithmetic model of Fly. The code
+was then deployed to the Machine and run there. Three of its conclusions did
+not survive, and one of them was a silent loss of every confirmation.
+
+### `CLIPS_CPU = "1"` does nothing on this Machine, and that is fine
+
+Measured inside the container on `8911330c421e68`:
+
+    os.cpu_count()            1
+    len(sched_getaffinity(0)) 1
+    grep -c ^processor        1
+    /sys/fs/cgroup/cpu.max    absent
+
+So `budget()` returns 1 whether the variable is set or not, and `throttled()`
+is False, which means ffmpeg is passed no `-threads` either. The 9.5x measured
+in section 6 needs a host that *reports* cores it will not grant. Oracle's
+micro shape is that host. A one-vCPU Fly Machine is not: what Fly throttles is
+the rate, 5ms in every 80ms, and the count it advertises is honest.
+
+The setting is therefore insurance -- for Oracle, and for any size above
+`shared-cpu-1x`, where two advertised vCPUs still share one 10ms slice. It is
+not the Fly fix, and section 6 implied it was.
+
+### The Machine is stopped 300 seconds after every start, whatever we do
+
+Five consecutive intervals from its own event log, all `exit_code=0`,
+`oom_killed=false`, `requested_stop=true`:
+
+    13:30:53.402 -> 13:35:54.188     300.8s
+    13:36:01.273 -> 13:41:01.276     300.0s
+    13:41:07.717 -> 13:46:07.727     300.0s
+    13:25:47.938 -> 13:30:47.965     300.0s
+    12:35:30.060 -> 12:40:30.143     300.1s
+
+Throughout all of it an external `GET /healthz` returned 200 every twenty
+seconds, and `min_machines_running = 1` was set. Traffic makes no difference
+and neither does the minimum. A timer that lands within a second of 300 five
+times is not Fly Proxy's idle sweep, which the docs describe as running "every
+few minutes" and stopping a Machine whose load is 0 -- so the comment this
+project started with, that the free trial stops a Machine five minutes after
+it starts, was right, and section 6's claim that current docs describe no such
+cap was wrong. What has not been established is whether a card removes it;
+`flyctl` does not report billing, and `fly machine update --autostop=off` was
+not run.
+
+**This inverts the five-minute budget.** It is not a target with a failsafe
+behind it. It is the hard length of a process up there, and it includes the
+app's own start-up. Two scans were killed by it while measuring: a cold
+`--fresh --shared` run at 72.5s of its own clock, and a second attempt at 62s.
+`CLIPS_UPTIME_LIMIT_S` and `resolve_attempts`/`resolve_finished` are the
+mechanism, not insurance, and the comment in fly.toml saying to delete the
+first once a card is on the account is now marked as unverified.
+
+### CPU is not what is wrong up there, and now there is a Fly number for it
+
+The aborted cold run, against the laptop pinned to one core over the same
+phases (fly1_capped.log; 81 matches against 90, a day apart):
+
+                                   laptop 1 core      Fly shared-cpu-1x
+    shared Twitch cache            12.3 MB            none at all
+    100 matches listed             17.0s              31.2s
+    match 1 checked                20.5s              35.0s
+    match 25 checked               49.6s              52.5s
+    matches 1 -> 25                29.1s              17.5s
+    "Twitch quota nearly spent"    0 in 418s          8 threads at 72.5s
+
+Through the stretch both runs did the same work, the Machine kept pace with
+the laptop and beat it. What it ran out of was Twitch. A later run that did
+finish -- 61 matches in 179.3s, inside one uptime window -- cost **8.86
+CPU-seconds including ffmpeg and yt-dlp**, which is 4.9% of one core, under
+even Fly's 6.25% baseline with no burst needed. That run read no frames, so it
+is not the whole cost; the laptop's one-core arm burned 158.8 CPU-seconds for
+90 matches with OCR, and 158.8 against a 500-second burst balance fits. The
+constraint is not the quota. It is that spending it needs more than 300
+seconds of Machine.
+
+### A frame costs 1.82s up there, which is this laptop on one core
+
+Eight of the Machine's own cached frames copied somewhere without sidecars and
+read through the production `Reader`, first one reported separately because it
+carries the model load:
+
+    first frame                3.76s
+    seven warm frames          mean 1.82s, min 0.36s, max 2.45s
+    engine construction        0.40s
+
+Against 2.03s on this laptop pinned to one core, and 13.2s on the Oracle box.
+**The Fly Machine is a one-core laptop, not a tenth of one.** That is the
+burst balance being spent -- at the 6.25% baseline these would be around 29s
+each -- so it is the honest number for a scan that starts after an idle
+stretch and an unknown one for the scan after that. Nothing published says how
+fast the balance accrues.
+
+Which makes the arithmetic uncomfortably close. A hundred matches wants about
+120 frames, so 218s of OCR, and the laptop's one-core run took 418s in total
+for 90 matches with the lookup phase overlapping badly. Fly's lookup phase is
+no slower. So a cold hundred is somewhere near 420-470s against a 300-second
+Machine -- about one and a half windows, which is why the resume path is the
+mechanism rather than a cushion.
+
+It also reprices the ~180 seconds section 6 found a scan spending waiting on
+its own other half. That is not a nice-to-have any more: 420s minus 180s is
+inside a window and 420s is not.
+
+### The shared Twitch cache had never existed on the box
+
+`/data` held ten account databases and no `twitch.db`, because the copy
+running until today predated the shared cache. Every scan the deployed box has
+ever run paid full price for listings it had already fetched, which is what
+emptied the bucket 72 seconds into the cold run. The finished 61-match run had
+1,763 listings already in hand and 665 bios on disk, and no quota sleep at
+all, so it is filling now.
+
+A second fault was found on the way: `init_schema` builds the shared tables
+from `schema_shared.sql`, and `package-data` listed only `schema.sql`, so no
+installed copy could open a database. It survived because the image also
+copies the source to /app and `python -m clipsvalorant` from there imports
+that complete copy. Fixed, with `tests/test_packaging.py` globbing for the
+next one.
+
+### What is still not measured, and cannot be from here
+
+- **100 matches end to end on the Machine.** It does not fit in 300 seconds;
+  the laptop's own one-core figure is 418s for 90 and the frame rate up there
+  is the same. Measuring it means driving the resume path across several
+  windows, which is a different measurement from the one the budget is
+  written about.
+- **What a frame costs once the burst balance is gone.** Every frame figure
+  above was taken on a Machine that had just started. If the baseline really
+  is 5ms in 80ms then a drained scan reads a frame in about 29s, which would
+  make the second consecutive scan a different program. The accrual rate is
+  not documented and was not measured.
+- **Whether a card removes the 300-second cap.** The one test that would
+  settle it is `--autostop=off`, which also decides whether the $5 allowance
+  is enough, so it is a billing decision rather than an experiment.
+- **The repeat-username requirement on the Machine.** The run that finished
+  re-checked 61 of 81 matches rather than skipping them, because the two
+  killed scans left matches attempted and unfinished. A clean repeat needs a
+  window where nothing was interrupted.

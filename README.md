@@ -298,14 +298,24 @@ Then `fly open`. After that, every change is
   goes: HenrikDev is 33 of a scan's 3,544 requests and its calls run on a thread
   beside the frames. The ceiling after it is Twitch, at 800 points a minute, which
   no tier of anyone else's key moves.
-- **`CLIPS_CPU` must match what the Machine is really granted, which is 1.** A shared
-  vCPU gets 5ms in every 80ms once its burst balance is spent, and onnxruntime sizes
-  its thread pool off the core count regardless: told one thread it reads a frame in
-  2.03s, left to guess it takes 19.39s. `fly scale vm shared-cpu-2x` does not change
-  that — the quota is pooled across a Machine's vCPUs rather than granted per vCPU —
-  so raise `CLIPS_CPU` only alongside a `performance` size, which is the only shape
-  with a 100% baseline and is barred on the Free plan. Remove the `[[vm]]` block from
-  `fly.toml` before scaling, or the next deploy resets the size.
+- **`CLIPS_CPU = "1"` is set, and on `shared-cpu-1x` it changes nothing.** Measured
+  inside the container: `os.cpu_count()`, `sched_getaffinity` and `/proc/cpuinfo` all
+  report 1, so the budget is 1 either way and ffmpeg is passed nothing. The 9.5x it is
+  worth (2.03s a frame against 19.39s) needs a host that *advertises* cores it will not
+  grant, which Oracle's micro shape does and this does not — what Fly throttles is the
+  rate, 5ms in every 80ms once the burst balance is spent. Keep it set anyway: it is
+  one line and `shared-cpu-2x` advertises two vCPUs while still getting one pooled
+  10ms slice, which brings the whole penalty back. Raise it only alongside a
+  `performance` size, the only shape with a 100% baseline, which is barred on the Free
+  plan. Remove the `[[vm]]` block from `fly.toml` before scaling, or the next deploy
+  resets the size.
+- **The Machine is stopped 300 seconds after it starts, every time.** Five consecutive
+  intervals in its event log land within a second of 300, all `requested_stop=true`,
+  while an external request returned 200 every twenty seconds and
+  `min_machines_running = 1` was set. So a scan up there has five minutes of process
+  life including start-up, and two measurement runs were killed mid-scan by it. This
+  is what `CLIPS_UPTIME_LIMIT_S` and the resume path are for, and they are the
+  mechanism rather than a safety net — see OPEN.md section 8.
 
 ---
 
@@ -710,7 +720,18 @@ times the hardware buys 1.6x. What costs 6.3x is *asking* for twelve threads and
 granted one, which is what onnxruntime does by default — it sizes its pool off
 `os.cpu_count()`, and the micro shape advertises vCPUs it is then throttled away from.
 Through the real `Reader` pinned to one core: 2.03s a frame told the truth, 19.39s left
-to guess. The box's 13.2s was that, and `CLIPS_CPU` is the fix.
+to guess. The box's 13.2s was that, and `CLIPS_CPU` is the fix — on the box. It is
+worth being exact about which hosts that means, because deploying it to Fly and
+measuring there showed it is not all slow ones: a `shared-cpu-1x` Machine reports one
+core honestly and throttles the rate instead, so the budget already equals the count
+and the setting is insurance up there rather than a fix.
+
+The first version of that fix also switched OCR off on the Machine altogether. It
+reached for `rapidocr_onnxruntime.utils.SessionOptions`, which exists in the 1.2.3 this
+laptop has and not in the 1.4.4 the image installs, and `Reader._load` caught the
+AttributeError along with everything else: 61 matches checked, 0 confirmed, and one
+line of warning saying there was no OCR engine. An optimisation that shares an
+`except` with the thing it is optimising can turn the whole product off quietly.
 
 A cold scan on one core with `CLIPS_CPU=1` takes 417.9s over 90 matches against 310.7s
 over 91 on all twelve, and finds the identical four encounters. One core is worth 36%,
@@ -796,9 +817,16 @@ ten matches, 5,357 for yrn's forty-four - before a single frame is read. What
 actually moves the number is frames: muddy read 140 and took 466s, blackcatw
 read 10 and took 141s.
 
-A hundred matches at yrn's rate is about six minutes here, and seven times that
-on the deployed box. Under five minutes is close but not yet true, and the lever
-is no longer the API.
+A hundred matches at yrn's rate is about six minutes here. "Seven times that on
+the deployed box" was the Oracle reading and most of the seven was the thread
+bug; on the Fly Machine the lookup phase keeps pace with this laptop held to one
+core, and 61 matches finished there in 179.3s for 8.86 CPU-seconds.
+
+Under five minutes is not a target up there, though. It is the length of a
+process: the Machine is stopped 300 seconds after it starts, five times running,
+whatever traffic it is being sent. So the lever is neither the API nor the CPU —
+it is the ~180 seconds a scan spends waiting on its own other half, and the
+resume path for whatever does not fit. OPEN.md section 8 has the measurements.
 
 #### How often there is anything to find at all
 
