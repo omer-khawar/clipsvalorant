@@ -237,6 +237,8 @@ class FrameReader:
     _playlists: dict[str, str | None] = None  # type: ignore[assignment]
     _indexes: dict[str, Index | None] = None  # type: ignore[assignment]
     _index_lock: threading.Lock = None  # type: ignore[assignment]
+    _playlist_lock: threading.Condition = None  # type: ignore[assignment]
+    _resolving: set = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         self._playlists = {}
@@ -245,14 +247,53 @@ class FrameReader:
         # four times over.
         self._indexes = {}
         self._index_lock = threading.Lock()
+        # Resolving one VOD twice at once became possible when the scan
+        # started resolving a match ahead: the same streamer in two matches
+        # in a row is the common shape of a confirmed encounter, so the
+        # warming thread and the match being read want the same VOD. Two
+        # yt-dlp processes for one answer is 2.4s and 50MB of nothing.
+        self._playlist_lock = threading.Condition()
+        self._resolving = set()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def playlist(self, vod_id: str) -> str | None:
-        """The direct HLS URL for a VOD, or None if it is gone or subscriber-only."""
-        if vod_id in self._playlists:
-            return self._playlists[vod_id]
-        url = self._resolve(vod_id)
-        self._playlists[vod_id] = url
+        """The direct HLS URL for a VOD, or None if it is gone or subscriber-only.
+
+        Resolved once however many threads ask at once. A second caller for a
+        VOD already in flight waits for the first one's answer rather than
+        starting its own subprocess, which is the whole point of resolving
+        ahead: duplicating the work would spend exactly what the head start
+        was meant to save.
+        """
+        with self._playlist_lock:
+            while True:
+                if vod_id in self._playlists:
+                    return self._playlists[vod_id]
+                if vod_id not in self._resolving:
+                    self._resolving.add(vod_id)
+                    break
+                self._playlist_lock.wait()
+        try:
+            url = self._resolve(vod_id)
+        except Exception:
+            # The same answer `_resolve` gives when yt-dlp will not talk to
+            # us, and cached for the same reason: a VOD past Twitch's
+            # retention is the commonest outcome in a sweep, and re-asking
+            # about it once per frame is how that gets expensive. This used
+            # to be remembered only when the prefetch happened to be the
+            # caller, so a direct call retried forever.
+            url = None
+        except BaseException:
+            # Cancellation is not an answer about the VOD, so nothing is
+            # written down and whoever is waiting resolves it themselves.
+            with self._playlist_lock:
+                self._resolving.discard(vod_id)
+                self._playlist_lock.notify_all()
+            raise
+        with self._playlist_lock:
+            self._playlists[vod_id] = url
+            self._resolving.discard(vod_id)
+            self._playlist_lock.notify_all()
         return url
 
     def _resolve(self, vod_id: str) -> str | None:
@@ -294,15 +335,19 @@ class FrameReader:
         if len(wanted) == 1:
             self.playlist(wanted[0])
             return
+        # `playlist` rather than `_resolve`, so the in-flight guard applies to
+        # these too: measured, six at a time take 3.5s against 13.5s one after
+        # another, and that advantage disappears if two of the six are the
+        # same VOD being resolved twice.
         with ThreadPoolExecutor(max_workers=min(workers, len(wanted))) as pool:
-            jobs = {pool.submit(self._resolve, v): v for v in wanted}
-            for job, vod_id in jobs.items():
+            jobs = [pool.submit(self.playlist, v) for v in wanted]
+            for job in jobs:
                 try:
-                    self._playlists[vod_id] = job.result()
+                    job.result()
                 except Exception:
                     # Same answer `playlist` gives when yt-dlp will not talk
                     # to us: there is no playlist, and that is not an error.
-                    self._playlists[vod_id] = None
+                    pass
 
     def index(self, vod_id: str) -> Index | None:
         """The VOD's segment table, fetched and parsed once.

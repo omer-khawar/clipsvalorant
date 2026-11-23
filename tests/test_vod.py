@@ -181,6 +181,54 @@ def test_one_lookup_that_explodes_does_not_cost_the_others(tmp_path):
     assert r.playlist("good") == "http://example.invalid/good.m3u8"
 
 
+def test_one_vod_wanted_by_two_threads_is_resolved_once(tmp_path):
+    """The scan now resolves playlists a match ahead, so two threads want the
+    same VOD whenever the same streamer turns up in consecutive matches -
+    which is the usual shape of a confirmed encounter. Two yt-dlp processes
+    for one answer is 2.4s and 50MB spent to save 2.4s, so the second caller
+    waits for the first rather than starting its own."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    r = _Resolver(tmp_path, delay=0.3)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        got = list(pool.map(r.playlist, ["same"] * 4))
+
+    assert r.resolved == ["same"], f"resolved more than once: {r.resolved}"
+    assert got == ["http://example.invalid/same.m3u8"] * 4, (
+        "a thread that waited for another's answer did not get it"
+    )
+
+
+def test_a_resolve_that_raises_is_remembered_as_no_playlist(tmp_path):
+    """`_resolve` catches what it expects and returns None; anything it does
+    not expect used to escape `playlist` uncached, so the next frame that
+    wanted the same VOD started another subprocess to fail the same way. It
+    was only ever written down when the prefetch happened to be the caller.
+    """
+    class Angry(_Resolver):
+        def _resolve(self, vod_id):
+            super()._resolve(vod_id)
+            raise RuntimeError("yt-dlp fell over")
+
+    r = Angry(tmp_path)
+    assert r.playlist("bad") is None
+    assert r.playlist("bad") is None
+    assert r.resolved == ["bad"], f"asked again after a failure: {r.resolved}"
+
+
+def test_a_vod_in_flight_does_not_block_a_different_one(tmp_path):
+    """The guard is per VOD, not a lock around resolving at all: six at a
+    time measured 3.5s against 13.5s one after another, and a guard that
+    serialised them would hand that back."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    r = _Resolver(tmp_path, delay=0.4)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(r.playlist, ["a", "b", "c", "d"]))
+
+    assert r.peak > 1, "different VODs were resolved one after another"
+
+
 def test_nothing_to_prefetch_is_not_an_error(tmp_path):
     r = _Resolver(tmp_path)
     r.prefetch_playlists([])

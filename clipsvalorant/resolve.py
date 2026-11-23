@@ -35,19 +35,20 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from clipsvalorant import calibrate, db
+from clipsvalorant import calibrate, cpu, db
 from clipsvalorant.cancel import Cancelled, CancelToken, NullToken
 from clipsvalorant.config import Config
 from clipsvalorant.models import Match, Player
 from clipsvalorant.twitch import TwitchClient, Vod
 from clipsvalorant.vision import Reader, wanted_names
-from clipsvalorant.vod import FrameReader, missing_tools
+from clipsvalorant.vod import PLAYLIST_WORKERS, FrameReader, missing_tools
 from clipsvalorant.watch import CERTAIN_NAMES, MAX_FRAMES, watch
 
 log = logging.getLogger(__name__)
@@ -121,6 +122,31 @@ MAX_PREFIX_CANDIDATES = 6
 # the match fetches what it needs itself and the prefetch's answer is
 # simply used by whoever wants it next.
 PREFETCH_WAIT_S = 20.0
+
+# How many of the next match's broadcasts to resolve playlists for while this
+# match's frames are being read. `ytdlp playlist` was 49.5s of a 418s scan -
+# 17 calls, one per broadcast opened, each about 2.4s of a subprocess starting
+# and then waiting on Twitch - and it sat on the critical path immediately
+# before the frames that need it. There is nothing to batch it with inside one
+# lobby, because a lobby almost never has two broadcasts worth opening, so the
+# only way to stop paying for it is to pay for it earlier.
+#
+# The ceiling is for the lobby that is nothing like the measured ones. 17
+# broadcasts were opened across 90 matches, so eight in one match is already
+# far past anything seen; past that, resolving more is speculation bought with
+# a subprocess each.
+MAX_WARM_VODS = 8
+# Six at a time is what `prefetch_playlists` defaults to and what measured
+# best on this laptop: 3.5s for six against 13.5s one after another. Two on a
+# small host, and for memory rather than for CPU - they are separate Python
+# interpreters at roughly 50MB each, and the deployed Machine has 1GB with a
+# scan already holding 600MB of it. The wall clock barely notices, because
+# this is hidden behind OCR either way.
+WARM_VOD_WORKERS = 2 if cpu.budget() <= 2 else PLAYLIST_WORKERS
+# The playlist warmer waits for the lookups it depends on, and no longer:
+# past this the match it was warming for is being read already and the
+# broadcasts it wanted have been resolved by whoever needed them.
+WARM_VOD_WAIT_S = 60.0
 
 # How long after a broadcast people are still cutting clips out of its VOD.
 CLIP_LOOKAHEAD_DAYS = 14
@@ -819,7 +845,27 @@ def _confirmation_would_be_lost(
     return row is not None and row["verdict"] in ("confirmed", "likely")
 
 
-def _warm_next(lookups: "Lookups", row, my_name: str, my_tag: str) -> None:
+def match_window(match: Match) -> tuple[int, int]:
+    """When the match started and ended, as epoch seconds.
+
+    One copy, because three threads work this out: the loop, the lookup
+    warmer and the playlist warmer, and the last two decide which broadcast
+    to resolve from it. A version of this that disagreed by a minute would
+    pick a different VOD and nothing would report it.
+
+    `started_at` is the queue pop rather than the first round - see
+    `calibrate.py` for the 76 to 210 seconds between them - which does not
+    matter here, because every caller is asking which broadcasts overlap the
+    match at all.
+    """
+    started = match.metadata.started_at
+    start = int((started.replace(tzinfo=timezone.utc)
+                 if started.tzinfo is None else started).timestamp())
+    return start, start + (match.metadata.game_length_in_ms or 0) // 1000
+
+
+def _warm_next(lookups: "Lookups", row, my_name: str,
+               my_tag: str) -> "set[str] | None":
     """Run one match's Twitch lookups early, on a thread of its own.
 
     Everything here is a hint and nothing waits on it. It searches for every
@@ -832,15 +878,81 @@ def _warm_next(lookups: "Lookups", row, my_name: str, my_tag: str) -> None:
         me = match.find_me(my_name, my_tag)
         if me is None:
             return
-        started = match.metadata.started_at
-        start = int((started.replace(tzinfo=timezone.utc)
-                     if started.tzinfo is None else started).timestamp())
-        end = start + (match.metadata.game_length_in_ms or 0) // 1000
+        _, end = match_window(match)
         names = [p.name for p in match.players if p.puuid != me.puuid]
         if names:
-            lookups.warm(names, end)
+            return lookups.warm(names, end)
     except Exception as exc:  # a hint must never fail a scan
         log.debug("Could not warm the next match: %s", exc)
+    return None
+
+
+def covering_vod(vods: list[Vod], start: int, end: int) -> Vod | None:
+    """The broadcast holding most of the match, or None if none holds any.
+
+    Factored out for the same reason `channels_worth_listing` below was: the
+    thread that resolves playlists a match ahead has to choose the same
+    broadcast this does, and two copies of a rule like this drift in silence.
+    A drifted copy would resolve the playlist for a VOD nobody opens while
+    the one that is opened pays the full 2.4s, and the scan would simply be
+    slower with nothing anywhere to say why.
+    """
+    best = max(vods, key=lambda v: v.overlap_s(start, end), default=None)
+    if best is None or best.overlap_s(start, end) == 0:
+        return None
+    return best
+
+
+def _warm_vods(lookups: "Lookups", watcher, row, my_name: str, my_tag: str,
+               after: "Future | None") -> None:
+    """Resolve the next match's playlists while this match's frames are read.
+
+    The two costs a scan alternates between share nothing: opening a
+    broadcast is a subprocess waiting on Twitch, reading a frame is OCR on
+    the CPU. `_warm_next` already moved the Twitch lookups into the frames;
+    this moves the one call that sat between them, which was the last thing
+    on the critical path that was pure waiting.
+
+    It runs on an executor nothing ever waits on, so every outcome here is
+    allowed to be slow, wrong or absent: `playlist` is what the match itself
+    calls, and it answers from this cache only if the answer happens to be
+    there. The in-flight guard in `FrameReader.playlist` is what stops the
+    two threads resolving the same VOD twice when the same streamer turns up
+    in consecutive matches, which is the usual shape of a confirmed one.
+
+    Aliases are not covered, deliberately: `_warm_next` does not read the
+    alias table because that would need a database connection on this
+    thread. An alias is almost always an exact name match, which the search
+    returns anyway, and nine of them exist across every database here.
+    """
+    if watcher is None:
+        return
+    try:
+        if after is not None:
+            try:
+                channels = after.result(timeout=WARM_VOD_WAIT_S)
+            except Exception:
+                return
+        else:
+            channels = None
+        if not channels:
+            return
+        match = Match.model_validate(json.loads(row["raw_json"]))
+        me = match.find_me(my_name, my_tag)
+        if me is None:
+            return
+        start, end = match_window(match)
+        wanted: list[str] = []
+        for vods in lookups.listings_for(channels).values():
+            best = covering_vod(vods, start, end)
+            if best is not None and best.id not in wanted:
+                wanted.append(best.id)
+                if len(wanted) >= MAX_WARM_VODS:
+                    break
+        if wanted:
+            watcher.frames.prefetch_playlists(wanted, workers=WARM_VOD_WORKERS)
+    except Exception as exc:  # a hint must never fail a scan
+        log.debug("Could not warm the next match's broadcasts: %s", exc)
 
 
 def channels_worth_listing(name: str, hits: list[dict]) -> list[str]:
@@ -1101,8 +1213,15 @@ class Lookups:
             for vod in vods:
                 _remember_vod(conn, vod)
 
-    def warm(self, names: list[str], match_end: int) -> None:
+    def warm(self, names: list[str], match_end: int) -> set[str]:
         """Fetch the next match's searches and listings, off the main thread.
+
+        Returns the channels this match makes candidates of, whether or not
+        their listings had to be fetched. The playlist warmer needs exactly
+        that set: picking covering VODs out of every listing the scan happens
+        to hold would speculate on channels that are not candidates here at
+        all - 920 of them by the end of a fortnight - and spend a subprocess
+        on each.
 
         A scan alternates between waiting on Twitch and reading frames, and
         the two use nothing in common: one is a socket, the other is OCR on
@@ -1118,16 +1237,16 @@ class Lookups:
         nothing at all, the main path still asks for exactly what it needs -
         this only decides whether the answer is already in hand.
         """
+        candidates: set[str] = set()
         try:
             answers = self.search(names)
-            wanted: set[str] = set()
             for name, hits in answers.items():
                 if isinstance(hits, list):
-                    wanted.update(channels_worth_listing(name, hits))
+                    candidates.update(channels_worth_listing(name, hits))
             with self._lock:
-                wanted -= set(self._listings)
+                wanted = candidates - set(self._listings)
             if not wanted:
-                return
+                return candidates
             known: set[str] = set()
             if self.db_path is not None:
                 try:
@@ -1143,7 +1262,7 @@ class Lookups:
                     known = set()
             ask = sorted(wanted - known)
             if not ask:
-                return
+                return candidates
             with ThreadPoolExecutor(
                 max_workers=min(LOOKUP_WORKERS, len(ask))
             ) as pool:
@@ -1164,6 +1283,18 @@ class Lookups:
             self.report.listings_prefetched += len(ask)
         except Exception as exc:  # a hint must never fail a scan
             log.debug("Prefetch for the next match gave up: %s", exc)
+        return candidates
+
+    def listings_for(self, channel_ids: "Iterable[str]") -> dict[str, list[Vod]]:
+        """The broadcast listings already in hand for these channels.
+
+        A snapshot under the lock, and only the ones that came back as
+        listings: a channel whose fetch failed is held as the error string,
+        which is an answer about the fetch rather than about the channel.
+        """
+        with self._lock:
+            return {cid: self._listings[cid] for cid in channel_ids
+                    if isinstance(self._listings.get(cid), list)}
 
     # ---- Layer 3 --------------------------------------------------------
 
@@ -1236,8 +1367,8 @@ def gather_evidence(
 
     # The best broadcast is simply the one holding the most of the match.
     ev.match_len_s = max(end - start, 0)
-    covering = max(vods, key=lambda v: v.overlap_s(start, end), default=None)
-    if covering is None or covering.overlap_s(start, end) == 0:
+    covering = covering_vod(vods, start, end)
+    if covering is None:
         return
     cand.vod = covering
     ev.vod_covers = covering.covers(start, end, slack_s=VOD_SLACK_S)
@@ -2023,6 +2154,12 @@ def resolve_recent(
             # share nothing - one is a socket, the other is OCR - so the
             # waiting can happen inside the reading instead of beside it.
             warmer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="warm")
+            # And a second one for the broadcasts those lookups turn out to
+            # point at. Separate from the warmer above because the main
+            # thread waits on that one and must never wait on this: opening
+            # a broadcast is 2.4s of subprocess, and the whole point is that
+            # it happens inside the frame reading rather than in front of it.
+            vodder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vods")
             try:
                 # A second wave exists because ingest no longer buys every
                 # match before the first broadcast is opened: the ones a
@@ -2034,7 +2171,8 @@ def resolve_recent(
                     _resolve_rows(
                         conn, client, cfg, rows, report=report,
                         game_id=game_id, watcher=watcher, cancel=cancel,
-                        lookups=lookups, warmer=warmer, on_match=on_match,
+                        lookups=lookups, warmer=warmer, vodder=vodder,
+                        on_match=on_match,
                     )
                     if more is None or cancel.cancelled:
                         break
@@ -2060,13 +2198,14 @@ def resolve_recent(
                 # lookup for a match it will not reach. Anything already
                 # fetched is written down on the way out.
                 warmer.shutdown(wait=False, cancel_futures=True)
+                vodder.shutdown(wait=False, cancel_futures=True)
                 lookups.write_down(conn)
                 conn.commit()
     return report
 
 
 def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
-                  cancel, lookups, warmer, on_match):
+                  cancel, lookups, warmer, vodder, on_match):
     """The scan loop itself, so that the thread running a match ahead of it
     is shut down by one `finally` rather than by every path out of here."""
     ahead: "Future | None" = None
@@ -2107,6 +2246,10 @@ def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
         if nxt is not None and not cancel.cancelled:
             ahead = warmer.submit(_warm_next, lookups, nxt,
                                   cfg.riot_name, cfg.riot_tag)
+            # Behind those lookups, on a thread nobody waits for: the
+            # playlists for whatever broadcasts they turn out to point at.
+            vodder.submit(_warm_vods, lookups, watcher, nxt,
+                          cfg.riot_name, cfg.riot_tag, ahead)
         # The attempt is written down before the work, not after it.
         # A match killed part-way - a deploy, a host that stops on a
         # timer - otherwise leaves no trace it was ever tried, so the

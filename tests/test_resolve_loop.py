@@ -827,3 +827,234 @@ def test_a_more_that_fails_does_not_lose_the_scan(cfg, monkeypatch,
     assert any("the ingest thread died" in e for e in report.errors), (
         "a failed tail must be said out loud, not swallowed"
     )
+
+
+# ---- resolving the next match's broadcasts while this one is read ---------
+#
+# `ytdlp playlist` was 49.5s of a 418s cold scan: 17 calls, one per broadcast
+# opened, about 2.4s each of a subprocess starting and then waiting on
+# Twitch, sitting on the critical path immediately in front of the frames
+# that need it. There is nothing to batch it with inside one lobby - a lobby
+# almost never has two broadcasts worth opening - so the only way to stop
+# paying for it is to pay for it earlier, on the thread already running a
+# match ahead.
+#
+# What these pin down is which VOD ids that thread chooses, because that is
+# the half that can be wrong without anything reporting it: too few and the
+# saving quietly disappears, too many and every candidate costs a Python
+# interpreter on the common case, which is the wrong person.
+
+
+class _WarmFrames:
+    """Stands in for FrameReader, recording which playlists were asked for."""
+
+    def __init__(self):
+        self.asked: list[list[str]] = []
+        self.workers: list[int] = []
+        self._lock = threading.Lock()
+
+    def prefetch_playlists(self, vod_ids, *, workers=6):
+        with self._lock:
+            self.asked.append(list(vod_ids))
+            self.workers.append(workers)
+
+
+class _WarmWatcher:
+    def __init__(self):
+        self.frames = _WarmFrames()
+        self.reader = None
+        self.limit = 10
+
+
+class _Lookups:
+    """Only the one method the playlist warmer uses."""
+
+    def __init__(self, listings):
+        self.listings = listings
+
+    def listings_for(self, channel_ids):
+        return {cid: self.listings[cid] for cid in channel_ids
+                if isinstance(self.listings.get(cid), list)}
+
+
+def _landed(value):
+    from concurrent.futures import Future
+
+    fut: "Future" = Future()
+    fut.set_result(value)
+    return fut
+
+
+def _vod_over(payload, vod_id, channel_id, *, offset=-60, duration_s=7200):
+    """A broadcast positioned relative to the fixture match's own clock."""
+    from clipsvalorant.models import Match
+    from clipsvalorant.resolve import match_window
+
+    start, _ = match_window(Match.model_validate(payload["data"]))
+    return Vod(id=vod_id, channel_id=channel_id, stream_id=None,
+               title="VALORANT", created_at="",
+               created_epoch=start + offset, duration_s=duration_s, url="")
+
+
+def _row(payload):
+    import json
+
+    return {"raw_json": json.dumps(payload["data"])}
+
+
+def test_the_next_matchs_broadcast_is_resolved_before_the_match_is_reached(
+        sample_payload):
+    """The contract: by the time a match is read, its playlist is in hand."""
+    from clipsvalorant import resolve as resolve_mod
+
+    watcher = _WarmWatcher()
+    lookups = _Lookups({"chan-a": [_vod_over(sample_payload, "vod-a", "chan-a")]})
+
+    resolve_mod._warm_vods(lookups, watcher, _row(sample_payload),
+                           "TestMe", "0001", _landed({"chan-a"}))
+
+    assert watcher.frames.asked == [["vod-a"]], (
+        "the broadcast covering the next match was not resolved ahead of it"
+    )
+
+
+def test_the_warmer_opens_the_same_broadcast_the_match_itself_would(
+        sample_payload):
+    """Two copies of "which broadcast holds this match" would drift silently.
+
+    A drifted copy resolves the playlist for a VOD nobody opens while the one
+    that is opened pays the full 2.4s, and the scan is slower with nothing
+    anywhere saying why. Both sides go through `covering_vod`, so this feeds
+    it a channel where the longer broadcast is the wrong answer: one that ran
+    for two hours and stopped before the match began, beside a shorter one
+    sitting on top of it.
+    """
+    from clipsvalorant import resolve as resolve_mod
+
+    before = _vod_over(sample_payload, "vod-early", "chan-a",
+                       offset=-7200, duration_s=7000)
+    over = _vod_over(sample_payload, "vod-over", "chan-a",
+                     offset=-30, duration_s=3600)
+
+    watcher = _WarmWatcher()
+    lookups = _Lookups({"chan-a": [before, over]})
+    resolve_mod._warm_vods(lookups, watcher, _row(sample_payload),
+                           "TestMe", "0001", _landed({"chan-a"}))
+
+    assert watcher.frames.asked == [["vod-over"]], (
+        "the warmer picked a broadcast the match would not have opened"
+    )
+
+
+def test_a_channel_with_no_covering_broadcast_costs_no_subprocess(
+        sample_payload):
+    """56 of every 67 candidates are the wrong person and read nothing.
+
+    Speculating a playlist for each would spend a Python interpreter per
+    candidate - roughly 50MB and 1.25s of start-up - on the common case,
+    which is the one shape of this change that could make a scan worse.
+    """
+    from clipsvalorant import resolve as resolve_mod
+
+    watcher = _WarmWatcher()
+    lookups = _Lookups({"chan-a": [_vod_over(sample_payload, "old", "chan-a",
+                                             offset=-99999, duration_s=60)]})
+    resolve_mod._warm_vods(lookups, watcher, _row(sample_payload),
+                           "TestMe", "0001", _landed({"chan-a"}))
+
+    assert watcher.frames.asked == [], "a non-covering broadcast was resolved"
+
+
+def test_only_this_matchs_candidates_are_speculated_on(sample_payload):
+    """By the end of a fortnight the scan holds 920 channels' listings.
+
+    Choosing covering broadcasts out of all of them rather than out of the
+    channels this match makes candidates of would speculate on channels that
+    are not candidates here at all, one subprocess each. `warm` reports its
+    candidate set for exactly this reason.
+    """
+    from clipsvalorant import resolve as resolve_mod
+
+    watcher = _WarmWatcher()
+    lookups = _Lookups({
+        "chan-a": [_vod_over(sample_payload, "vod-a", "chan-a")],
+        "chan-stranger": [_vod_over(sample_payload, "vod-stranger",
+                                    "chan-stranger")],
+    })
+    resolve_mod._warm_vods(lookups, watcher, _row(sample_payload),
+                           "TestMe", "0001", _landed({"chan-a"}))
+
+    assert watcher.frames.asked == [["vod-a"]], (
+        "a channel that is not a candidate in this match was resolved anyway"
+    )
+
+
+def test_the_number_of_broadcasts_warmed_has_a_ceiling(sample_payload):
+    """17 broadcasts were opened across 90 matches, so eight in one lobby is
+    already far past anything measured. Past the ceiling, resolving more is
+    speculation bought with a subprocess each."""
+    from clipsvalorant import resolve as resolve_mod
+
+    listings = {
+        f"chan-{i}": [_vod_over(sample_payload, f"vod-{i}", f"chan-{i}")]
+        for i in range(resolve_mod.MAX_WARM_VODS + 5)
+    }
+    watcher = _WarmWatcher()
+    resolve_mod._warm_vods(_Lookups(listings), watcher, _row(sample_payload),
+                           "TestMe", "0001", _landed(set(listings)))
+
+    assert len(watcher.frames.asked[0]) == resolve_mod.MAX_WARM_VODS
+
+
+def test_warming_broadcasts_is_a_hint_and_cannot_fail_a_scan(sample_payload):
+    """Everything on this thread is optional: `playlist` is what the match
+    calls, and it answers from this cache only if the answer is there."""
+    from concurrent.futures import Future
+
+    from clipsvalorant import resolve as resolve_mod
+
+    class Angry(_Lookups):
+        def listings_for(self, channel_ids):
+            raise RuntimeError("the lookups fell over")
+
+    resolve_mod._warm_vods(Angry({}), _WarmWatcher(), _row(sample_payload),
+                           "TestMe", "0001", _landed({"chan-a"}))
+
+    broken: "Future" = Future()
+    broken.set_exception(RuntimeError("the lookups never landed"))
+    resolve_mod._warm_vods(_Lookups({}), _WarmWatcher(), _row(sample_payload),
+                           "TestMe", "0001", broken)
+
+
+def test_nothing_is_warmed_without_an_ocr_engine(sample_payload):
+    """No watcher means no frames will be read, so no playlist is wanted."""
+    from clipsvalorant import resolve as resolve_mod
+
+    resolve_mod._warm_vods(_Lookups({}), None, _row(sample_payload),
+                           "TestMe", "0001", _landed({"chan-a"}))
+
+
+def test_a_lobby_the_warmer_knows_nothing_about_warms_nothing(sample_payload):
+    """`warm` returns None when it could not search at all, and an empty set
+    when the lobby made no candidates. Neither is a reason to go looking
+    through every listing the scan happens to hold."""
+    from clipsvalorant import resolve as resolve_mod
+
+    watcher = _WarmWatcher()
+    lookups = _Lookups({"chan-a": [_vod_over(sample_payload, "vod-a", "chan-a")]})
+    for nothing in (None, set()):
+        resolve_mod._warm_vods(lookups, watcher, _row(sample_payload),
+                               "TestMe", "0001", _landed(nothing))
+    assert watcher.frames.asked == []
+
+
+def test_a_small_host_resolves_fewer_playlists_at_once():
+    """Six yt-dlp processes are six Python interpreters at roughly 50MB each,
+    and the deployed Machine has 1GB with a scan already holding 600MB. The
+    wall clock barely notices, because this is hidden behind OCR either way."""
+    from clipsvalorant import cpu
+    from clipsvalorant import resolve as resolve_mod
+
+    assert resolve_mod.WARM_VOD_WORKERS == (
+        2 if cpu.budget() <= 2 else resolve_mod.PLAYLIST_WORKERS
+    )
