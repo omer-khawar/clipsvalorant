@@ -149,17 +149,23 @@ WARM_VOD_WORKERS = 2 if cpu.budget() <= 2 else PLAYLIST_WORKERS
 WARM_VOD_WAIT_S = 60.0
 
 # Only the next match is warmed, and the temptation is to warm six, because
-# the sequence says depth one rarely helps: of the fifteen matches in a cold
-# scan that open a broadcast, eight follow a match that cost 0.8s, which
-# cannot hide a 2.4s resolve. Warming six ahead does land them - the
-# broadcasts the match loop paid for inline fell from 7 to 3 - and it was
-# still a clear loss, because what it pulls forward is not the resolve but
-# the Twitch listing requests behind it. Those are 80% of a scan's requests
-# and already run at about 725 points a minute against a bucket of 800, so
-# issuing them earlier does not make them cheaper, it makes them collide:
-# four quota pauses, two of them 58s, the first 36s into the scan, and
-# 290.0s against 258.5-277.8s for depth one. Nothing is wrong with the
-# lookahead; there is simply no headroom to spend. See OPEN.md section 9.
+# the sequence says depth one rarely gets a window: of the fifteen matches in
+# a cold scan that open a broadcast, eight follow a match that cost 0.8s,
+# which cannot hide a 2.4s resolve.
+#
+# Depth six was built and measured and lost. What it pulls forward is not the
+# resolve but the Twitch listing requests behind it, and those are 80% of a
+# scan's requests already running at about 725 points a minute against a
+# bucket of 800. Issuing them earlier does not make them cheaper, it makes
+# them collide: four quota pauses, two of them 58s, the first 36s in, and
+# 290.0s against 258.5-277.8s for depth one. There is no headroom to pull
+# into. What it bought is not even clear - depth one paid inline for 7
+# broadcasts on one run and 4 on another, against depth six's 3.
+#
+# Depth one stays because its cost is zero rather than because its saving was
+# shown: of the 10 broadcasts the warmer speculated on, all 10 were asked for
+# later, so no yt-dlp process is spent on a wrong guess. See OPEN.md
+# section 9.
 
 # How long after a broadcast people are still cutting clips out of its VOD.
 CLIP_LOOKAHEAD_DAYS = 14

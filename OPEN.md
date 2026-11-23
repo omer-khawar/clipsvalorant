@@ -789,6 +789,11 @@ was asked as a count instead: for every broadcast the scan opens, was its
 playlist already in hand when the match asked for it? That is a boolean per
 broadcast with no noise in it.
 
+That last sentence is wrong, and a third run is what showed it. The count has
+no *timing* noise in it, which is not the same thing: how many broadcasts a
+scan opens at all depends on which VODs still exist when it runs, and that
+moves between runs by more than the change does.
+
 Reading the instrument's own output needs one piece of the code. A
 `playlist` call on the match loop is `open_broadcasts` finding exactly one
 VOD left to resolve and doing it inline, because `prefetch_playlists`
@@ -797,13 +802,28 @@ afterwards. So warming cannot turn a miss into a hit - warm the VOD first
 and `wanted` comes back empty, so the call never happens. **The hit count is
 the control and the miss count is the signal.**
 
-    depth   calls on the match loop   already in hand   paid inline
-      1               32                    25               7
-      6               28                    25               3
+    depth   opened   already in hand   paid inline   warmed   wasted
+      1        32              25              7           8*      -
+      6        28              25              3          10*      -
+      1        25              21              4          10       0
 
-Hits identical, total down four, misses down four. **Four matches that paid
-a serial resolve at depth one stopped paying it** - about 11s of critical
-path, exactly as designed.
+    * a lower bound; see the note on `vods N calls` below
+
+The first two rows were measured first and read as "four matches stopped
+paying a serial resolve, about 11s of critical path, exactly as designed".
+Then depth one was run again and paid inline for **four**. So depth one
+alone spans 7 and 4, and depth six's 3 sits inside that spread rather than
+below it. **The mechanism gain is real in direction and unmeasured in size**
+- one run an arm cannot separate 3 from 4, and the arms did not open the
+same number of broadcasts (32, 28, 25) because VOD availability moved
+underneath them.
+
+What the third run does settle is the cost, which nothing had counted:
+**every one of the 10 broadcasts the warmer speculated on was asked for
+later, so depth-one warming wastes nothing at all.** No yt-dlp process and
+no Twitch round trip is spent on a guess that was wrong. That is what makes
+depth one worth keeping on a scan that may not get slower - not a saving
+anybody has measured, but a cost of zero.
 
 ### And depth six lost anyway
 
@@ -834,7 +854,8 @@ and the Twitch bucket has almost none.
 
 This is not a tuning question with a better number hiding in it. Every depth
 above one pulls listings forward, and that is the one thing there is no room
-for. The lookahead stays at one match.
+for. The lookahead stays at one match - and on the numbers above, what depth
+six was buying may have been a single broadcast.
 
 ### What is still open here
 
@@ -844,11 +865,12 @@ for. The lookahead stays at one match.
   removed 89% of listing requests in one measurement, and this is what is
   left after it. *Fewer* listings is the one lever here that is not spent;
   *earlier* listings is now measured to be a loss.
-- **Depth one's own value is still unproven.** The A/B could not separate it
-  from noise, and the count above compares depth one with depth six, not
-  with no warming at all - so the 7 it pays inline has no baseline beside
-  it. It is kept because it is free and correct, not because it was shown to
-  pay. A depth-zero arm of the same count would settle it in one run.
+- **Depth one's own value is still unproven, and now known to be free.** The
+  A/B could not separate it from noise, and the count compares depth one
+  with depth six, never with no warming at all, so the 4-to-7 it pays inline
+  has no baseline beside it. Its waste is measured and is zero. A depth-zero
+  arm of the same count would settle the saving, and wants more than one run
+  an arm, because depth one varied by three broadcasts against itself.
 - **`vods N calls` in the instrument is a lower bound, not a total.** A warm
   batch of one resolves inline on the warming thread; a batch of two or more
   goes to a pool whose thread name is indistinguishable from the per-match
