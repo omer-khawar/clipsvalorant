@@ -18,37 +18,61 @@ primary_region = "iad"
   PORT = "8080"
   RIOT_REGION = "na"
 
-  # One, and not what `nproc` says, because a shared Machine is throttled
-  # rather than given fewer cores: Fly allows a shared vCPU 5ms in every 80ms
-  # once a burst balance of at most 500 seconds has drained, and the balance
-  # is pooled across the Machine's vCPUs. onnxruntime sizes its thread pool
-  # off the core count and spins while it waits, so being told the truth here
-  # is worth 9.5x - measured on one core, eight frames: 2.03s a frame against
-  # 19.39s. Raise it only alongside a `performance` size, which gets the whole
-  # 80ms and is the only shape where more threads are a real promise.
+  # Insurance, and measured on the Machine to be exactly that and no more.
+  # onnxruntime sizes its thread pool off the core count and spins while it
+  # waits for work, so on a host that reports cores it will not grant, every
+  # thread past the first fights the one doing something: 2.03s a frame
+  # against 19.39s, measured on one core. A shared-cpu-1x Machine is not that
+  # host. `os.cpu_count()`, `sched_getaffinity` and /proc/cpuinfo all say 1 on
+  # 8911330c421e68, so `budget()` returns 1 with this line or without it and
+  # `throttled()` is False, which means ffmpeg is passed nothing either. What
+  # Fly throttles is the rate - 5ms in every 80ms once a burst balance of at
+  # most 500 seconds has drained, pooled across the Machine's vCPUs - and no
+  # API reports that number at all. The line earns its keep the moment the
+  # size changes: shared-cpu-2x reports two cores and still grants 10ms in
+  # every 80, which is the shape the 9.5x comes back on.
   CLIPS_CPU = "1"
 
-  # What the free trial does to a Machine: stops it five minutes after it
-  # starts, whatever it is in the middle of, and no environment variable
-  # announces that. So the app is told rather than left to infer it, and it
-  # spends the warning: a countdown before the deadline, and an offer to pick
-  # the scan back up afterwards instead of it simply vanishing. Every match
-  # that finished is already committed, so resuming is a shorter scan.
+  # Not the free trial, which is what this used to say. It is Fly Proxy
+  # stopping an idle Machine, and the five minutes is real: 8911330c421e68 was
+  # started by the proxy at 12:35:30 and stopped by flyd at 12:40:30 on
+  # 2026-11-23, five minutes to the second, exit_code=0 requested_stop=true.
+  # So a card on the account does not remove it and this line must not be
+  # deleted for that reason - see the note on auto_stop_machines below.
   #
-  # Delete this line once a card is on the account. The cap goes with the
-  # trial, and a deadline that never arrives would warn for nothing.
+  # The app is told rather than left to infer it, because nothing announces
+  # the deadline from in here, and it spends the warning: a countdown before
+  # the deadline, and an offer to pick the scan back up afterwards instead of
+  # it simply vanishing. Every match that finished is already committed, so
+  # resuming is a shorter scan. Delete it only if autostop is turned off.
   CLIPS_UPTIME_LIMIT_S = "300"
 
 [http_service]
   internal_port = 8080
   force_https = true
 
-  # One machine stays up, deliberately. The queue lives in memory, so a
-  # machine that stops takes the line with it: everyone waiting is told
-  # their ticket means nothing, and the scan that was running dies halfway.
-  # That was an acceptable trade when one person used this and could simply
-  # scan again; it is not when the URL has been handed to friends who are
-  # waiting their turn.
+  # This does not do what it was written to do, and the Machine's event log is
+  # where that showed up. The queue lives in memory, so a Machine that stops
+  # takes the line with it and kills the scan that was running, which is why
+  # `min_machines_running` is 1. Fly stops it anyway, five minutes after the
+  # proxy starts it, with no traffic in between.
+  #
+  # Fly's proxy reference says that where a region holds a single Machine it
+  # "checks if the Machine has any traffic; if the Machine has no traffic (a
+  # load of 0), then the proxy stops or suspends the Machine", and the
+  # long-running-tasks blueprint is blunter still: the proxy "does not look
+  # inside the container", so a Machine twenty minutes into a job and a
+  # Machine doing nothing look identical to it. The autostop page's promise
+  # that `min_machines_running = 1` keeps one Machine running "all the time"
+  # is never reconciled with that rule, and the box follows the rule.
+  #
+  # The documented fix is `auto_stop_machines = "off"`, which is one Machine
+  # running continuously: about $6.70 a month on this size against the Free
+  # plan's $5 of monthly usage. That is a bill, not a config change, so it is
+  # left as it is until someone decides to pay it. A scan driven from the page
+  # generates the traffic that keeps the Machine up; one driven over SSH does
+  # not, which is why measurements taken that way need a request loop beside
+  # them or they measure the proxy instead.
   auto_stop_machines = "stop"
   auto_start_machines = true
   min_machines_running = 1

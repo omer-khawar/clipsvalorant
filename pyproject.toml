@@ -23,8 +23,14 @@ build-backend = "setuptools.build_meta"
 packages = ["clipsvalorant"]
 
 [tool.setuptools.package-data]
-# db.py reads schema.sql from the package directory at runtime.
-clipsvalorant = ["schema.sql"]
+# db.py reads both of these from the package directory at runtime, and a wheel
+# that ships one of them is worse than one that ships neither: `init_schema`
+# creates the shared Twitch tables from schema_shared.sql, so an install
+# missing it raises FileNotFoundError the first time any database is opened --
+# which on the deployed box only showed up when something ran from outside
+# /app, because the image also copies the source there and that copy is
+# complete. test_packaging.py now fails if a .sql file is added and not listed.
+clipsvalorant = ["schema.sql", "schema_shared.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

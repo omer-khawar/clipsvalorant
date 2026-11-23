@@ -195,15 +195,22 @@ onnxruntime sizes its thread pool off `os.cpu_count()` and spins while it waits 
 work, so on a machine that reports cores it will not grant, every thread past the first
 competes for the one doing something. Measured through `vision.Reader` pinned to a
 single core, eight frames an arm: **2.03s a frame told `CLIPS_CPU=1`, 19.39s left to
-guess** -- and the deployed box has always read a frame in about 13s, which is this and
-nothing else. `cpu.budget()` is the only place that number comes from, and `CLIPS_CPU`
-is how a host says what it is really giving us, because nothing reports it: Oracle's
-micro shape advertises its vCPUs and throttles to an eighth of one, and a Fly shared
-vCPU is allowed 5ms in every 80ms once a burst balance of at most 500s has drained.
-ffmpeg is told the same number, since `PREFETCH` decoders each taking the core count is
-the identical mistake in a second library. None of this costs anything where it is not
-needed: reading a frame barely wants a second core -- twelve buy 1.6x -- so on a real
-machine the budget *is* the core count and nothing changes.
+guess**. Which hosts that bites is worth being exact about, because it is not simply
+the slow ones: a host has to report cores it will not grant. Oracle's micro shape does
+-- it advertises its vCPUs and throttles to an eighth of one, and reads a frame in about
+13s, which is the throttle and this compounding. A Fly `shared-cpu-1x` Machine does not:
+measured on 8911330c421e68, `os.cpu_count()`, `sched_getaffinity` and /proc/cpuinfo all
+say 1, so `budget()` returns 1 either way, `throttled()` is False, and `CLIPS_CPU=1`
+there changes nothing whatsoever. **It is insurance on Fly, not the Fly fix** -- what
+Fly throttles is the rate, 5ms in every 80ms once a burst balance of at most 500s has
+drained, and nothing reports that number, so `shared-cpu-2x` would report two cores,
+still grant 10ms in every 80, and bring the whole penalty back.
+
+`cpu.budget()` is the only place the number comes from, and ffmpeg is told the same one,
+since `PREFETCH` decoders each taking the core count is the identical mistake in a
+second library. None of this costs anything where it is not needed: reading a frame
+barely wants a second core -- twelve buy 1.6x -- so on a machine that is honest the
+budget *is* the core count and nothing changes.
 
 **Hardware dominates everything.** One match costs ~4.7s on a 12-core laptop and ~34s on
 the 1/8 OCPU box. Before concluding that something got slower, check which machine the
