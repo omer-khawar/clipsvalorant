@@ -698,3 +698,165 @@ next one.
   re-checked 61 of 81 matches rather than skipping them, because the two
   killed scans left matches attempted and unfinished. A clean repeat needs a
   window where nothing was interrupted.
+
+---
+
+## 9. The gap was half what it looked like, and the rest of it is the bucket
+
+Section 6 put "roughly 180s of a 418s scan is work waiting on other work",
+arrived at by subtracting the OCR bucket from the wall clock. That
+subtraction hid where the time was. Measured instead from the gaps between
+consecutive `match N/90 checked` lines in the same log:
+
+    before the first match line        20.5s   account, ingest, listing
+    74 matches that read nothing       59.9s   0.81s each, median 0.80s
+    15 matches that opened a VOD      337.2s   11.7s to 66.4s, mean 22.5s
+                                      -----
+                                      417.6s
+
+**85% of a cold scan is fifteen matches.** The lookup phase is not the
+problem and there are no idle threads to speak of: a match with nobody worth
+opening costs eight tenths of a second, which is the thread running a match
+ahead already doing its job. Inside one of the fifteen: about 2.9s resolving
+a playlist, 0.25s fetching an index, and 15-18s of frames.
+
+So the gap worth closing was the playlist resolve - `ytdlp playlist`, 49.5s
+over 17 calls, every second of it pure waiting and all of it on the critical
+path immediately in front of the frames that need it.
+
+### Why batching it was the wrong instinct
+
+Six real VODs, three ways, measured:
+
+    one yt-dlp process each, serial       13.46s
+    one each, six threads                  3.53s
+    ONE process given six URLs             4.75s
+
+The parallelism was already right - `prefetch_playlists` does exactly the
+middle one - and one process resolving six inputs is *slower*, because it
+does them in sequence after saving a single interpreter start. Keying that
+batch by yt-dlp's own `%(id)s` also mismatched the input ids on five of six.
+
+`open_broadcasts` batches within a lobby, and that buys nothing, because a
+lobby almost never has two broadcasts worth opening: 17 across 90 matches.
+There is nothing to batch it *with*. The only way to stop paying is to pay
+earlier.
+
+### Why depth one rarely gets a window
+
+Warming one match ahead gives a window equal to the previous match's
+duration. The heavy matches are not spread out:
+
+    cold scan, 90 matches: heavy at 12, 26, 34, 35, 36, 48, 65, 66, 67,
+                           70, 81, 82, 87, 88, 89
+    windows before each:   0.4, 0.3, 0.9, 31.9, 18.4, 0.6, 0.7, 12.7,
+                           25.5, 0.6, 1.9, 12.1, 1.0, 19.9, 18.4
+
+Seven of fifteen follow another heavy match and have twenty or thirty seconds
+to hide a resolve in. **Eight follow a match that cost half a second.** On
+the two runs measured today it was three of ten. So depth one can recover
+about a third of the 49.5s and no more, which is why the A/B could not see
+it: 5% against a run-to-run variance of 10%.
+
+That argument is sound and it is what motivated looking further ahead. The
+reason looking further ahead is still the wrong move has nothing to do with
+the sequence - see below.
+
+### What the A/B did and did not settle
+
+Three arms, NEW/OLD/NEW, one core, `CLIPS_CPU=1`, `--fresh --shared` so every
+arm starts at identical cache warmth:
+
+    arm    wall    sleep   heavy   s in heavy   per heavy   frames   found
+    new1  265.3s   43.0s     10       193.3s      19.33s      68     1c 1l
+    old1  277.8s    0.0s     11       214.6s      19.51s      73     1c 1l
+    new2  258.5s   50.0s      9       192.7s      21.41s      65     1c 1l
+
+**Settled: the finds are identical.** One confirmed and one likely on all
+three arms, which is what this change is allowed to cost and does not.
+
+**Not settled: the speed.** The arms did not do equal work - 65, 68 and 73
+frames, 11, 12 and 13 playlists - and the two new arms happened to spend 43
+and 50 seconds asleep on HenrikDev's quota where the old arm spent none.
+Normalised per heavy match the new arms are 19.33s and 21.41s against the
+old arm's 19.51s: the same code varies more between runs than the change is
+worth. The wall-clock column is not evidence and is not being claimed.
+
+### So the mechanism was measured instead
+
+Timing could not see a 2.4s change through a 19s variance, so the question
+was asked as a count instead: for every broadcast the scan opens, was its
+playlist already in hand when the match asked for it? That is a boolean per
+broadcast with no noise in it.
+
+Reading the instrument's own output needs one piece of the code. A
+`playlist` call on the match loop is `open_broadcasts` finding exactly one
+VOD left to resolve and doing it inline, because `prefetch_playlists`
+short-circuits at a single VOD; the hits are `inspect` asking again
+afterwards. So warming cannot turn a miss into a hit - warm the VOD first
+and `wanted` comes back empty, so the call never happens. **The hit count is
+the control and the miss count is the signal.**
+
+    depth   calls on the match loop   already in hand   paid inline
+      1               32                    25               7
+      6               28                    25               3
+
+Hits identical, total down four, misses down four. **Four matches that paid
+a serial resolve at depth one stopped paying it** - about 11s of critical
+path, exactly as designed.
+
+### And depth six lost anyway
+
+    depth   wall     twitch.videos        twitch quota pauses
+      1    265.3s   2234 calls / 217.0s          0
+      1    258.5s   2205 calls / 212.9s          0
+      0    277.8s   2231 calls / 215.6s          0
+      6    290.0s   2208 calls / 443.0s          4
+
+**Same requests, twice the waiting.** 2,208 calls against 2,234, and the
+listing bucket's thread-time went from 217s to 443s - 152.7% of a wall clock
+it used to be 82% of. Four pauses, two of them 58s, the first 36.4s into the
+scan, before the scan had properly started. 290.0s is the slowest arm
+measured on this machine, against a depth-one spread of 258.5s to 277.8s.
+
+The constant's comment had argued that looking further ahead "costs almost
+nothing in extra requests because both halves are already cached". That was
+true and beside the point. The request *count* barely moved. What moved was
+the *rate*: listings are 80% of a scan's requests and already run at about
+725 points a minute against a bucket of 800, so a scan has about 9% of
+headroom and spends it as it goes. Warming six matches ahead does not create
+requests, it bunches the ones there are, and a bucket does not care that you
+were frugal earlier.
+
+So this file's **"count requests, not items" has a sibling: count the rate,
+not the total.** Moving work earlier is free only on a resource with slack,
+and the Twitch bucket has almost none.
+
+This is not a tuning question with a better number hiding in it. Every depth
+above one pulls listings forward, and that is the one thing there is no room
+for. The lookahead stays at one match.
+
+### What is still open here
+
+- **The ceiling is the Twitch listing bucket, and nobody has attacked it.**
+  2,208 calls over 80 matches is 27.6 a match and 80% of everything the scan
+  asks for, and it is what made depth six fail. `twitch_no_archive` already
+  removed 89% of listing requests in one measurement, and this is what is
+  left after it. *Fewer* listings is the one lever here that is not spent;
+  *earlier* listings is now measured to be a loss.
+- **Depth one's own value is still unproven.** The A/B could not separate it
+  from noise, and the count above compares depth one with depth six, not
+  with no warming at all - so the 7 it pays inline has no baseline beside
+  it. It is kept because it is free and correct, not because it was shown to
+  pay. A depth-zero arm of the same count would settle it in one run.
+- **`vods N calls` in the instrument is a lower bound, not a total.** A warm
+  batch of one resolves inline on the warming thread; a batch of two or more
+  goes to a pool whose thread name is indistinguishable from the per-match
+  frame pool. `warm_hits2.py` counts the decision instead of the thread, and
+  also prints the waste - a VOD the warmer resolved that no match ever asked
+  for, which nothing has ever counted.
+- **This does not reach five minutes on its own.** The whole playlist leg is
+  49.5s of 418, or about 45s of today's 265. What remains is frames, and on
+  one core the OCR engine is the scan. The only lossless lever anyone has
+  found there is section 7's upside-down check, and it changes the text on 30
+  of 70 frames in both directions, so it needs the replay rather than a flag.
