@@ -24,6 +24,12 @@ services:
       # that survives a rebuild is the mounted volume.
       DB_PATH: /data/clipsvalorant.db
       PORT: "8080"
+      # The micro shape reports its vCPUs and is then throttled to an eighth
+      # of one OCPU, so the core count here is a promise nobody is keeping.
+      # onnxruntime believes it and spins: measured on one core, eight frames
+      # apiece, 2.03s a frame when told and 19.39s when left to guess. That
+      # second number is roughly what this box has always read a frame in.
+      CLIPS_CPU: "1"
     volumes:
       - app_data:/data
     # No `ports:` on purpose. The app is reachable only through Caddy, so

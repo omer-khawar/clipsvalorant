@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import bisect
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -49,6 +48,8 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import cpu
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ MAX_INDEX_BYTES = 8 * 1024 * 1024
 #
 # On a machine with cores to spare the original reasoning still holds, so
 # this scales rather than dropping to one everywhere.
-PREFETCH = 1 if (os.cpu_count() or 1) <= 2 else 4
+PREFETCH = 1 if cpu.budget() <= 2 else 4
 # How many VODs to resolve playlists for at once. Resolving one costs about
 # 2.6 seconds, of which 1.25 is `yt-dlp` starting Python up before it has
 # touched the network at all - so this is idle time twice over, and a scan
@@ -406,9 +407,17 @@ class FrameReader:
 
     @staticmethod
     def _run_ffmpeg(args: list[str], dest: Path) -> Path | None:
+        # Told, rather than left to take the core count. Decoding ten seconds
+        # of 720p60 does scale with threads - measured on a generated segment,
+        # seeking 8.5s in, 0.26s with twelve against 0.81s with one - so this
+        # is not free on a big machine, where the budget is the core count and
+        # nothing changes. It matters on a small one, where PREFETCH decoders
+        # each claiming twelve threads compete with the OCR they exist to
+        # feed, and the OCR is what the scan is waiting for.
         try:
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-loglevel", "error", *args,
+                ["ffmpeg", "-nostdin", "-loglevel", "error",
+                 "-threads", str(cpu.budget()), *args,
                  "-frames:v", "1", "-y", str(dest)],
                 capture_output=True, timeout=FRAME_TIMEOUT_S,
             )

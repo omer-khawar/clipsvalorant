@@ -27,8 +27,15 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from . import cpu
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 # Words Valorant paints on the screen that other games do not. Compared after
 # stripping punctuation and spaces, because OCR drops and invents both.
@@ -123,6 +130,42 @@ OCR_CACHE_MAX = 512
 OCR_SIDECAR_VERSION = 1
 
 
+@contextmanager
+def _threads_capped() -> "Iterator[None]":
+    """Hold onnxruntime to the threads this host will actually grant.
+
+    Left alone it takes the core count, which on a throttled or shared
+    instance is a promise nobody is keeping: one core asked for twelve threads
+    reads a frame in 8.44s against 1.34s asked for one, measured, because the
+    pool spins while it waits. See cpu.py for the rest of that table.
+
+    rapidocr builds its own SessionOptions and offers no way to pass one in,
+    so the class it imported is swapped for the length of the construction and
+    put back afterwards. Crude, and the alternative is a 6.3x penalty on every
+    machine small enough to need this project to be quick.
+    """
+    try:
+        from rapidocr_onnxruntime import utils
+    except ImportError:
+        yield
+        return
+    want = cpu.budget()
+    real = utils.SessionOptions
+
+    def capped() -> object:
+        opt = real()
+        opt.intra_op_num_threads = want
+        # One graph, run start to finish: there is nothing to run beside it.
+        opt.inter_op_num_threads = 1
+        return opt
+
+    utils.SessionOptions = capped
+    try:
+        yield
+    finally:
+        utils.SessionOptions = real
+
+
 class Reader:
     """Wraps the OCR engine, which is loaded once and is slow to start."""
 
@@ -145,7 +188,8 @@ class Reader:
         except ImportError:
             return
         try:
-            self._engine = RapidOCR()
+            with _threads_capped():
+                self._engine = RapidOCR()
         except Exception:
             self._engine = None
 

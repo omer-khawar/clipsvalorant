@@ -264,15 +264,21 @@ broadcast is opened; they are fetched on a thread while frames are read, and
 `resolve_recent`'s `more` hook judges them in the same scan against the same
 memory.
 
-**What would settle the rest** is a decision rather than a measurement:
-`MAX_PREFIX_CANDIDATES` is 6, and the position of the real channel among the
-candidates a name search yields was measured for every tie on record. Of the
-ten confirmations the filter can still reach, nine sit at position 4 or
-better and one - `Subroza` -> `subroza` - sits at 7. Dropping the cap to 4
-removes about a third of the listings, which is about 80 seconds of Twitch
-budget, and costs that one confirmation. That is a trade between the
-five-minute target and the one thing this program is good at, so it is not a
-decision to take quietly.
+**Lowering `MAX_PREFIX_CANDIDATES` was considered and refused.** An earlier
+draft of this section priced it wrongly, and the correction is worth keeping
+because the mistake is easy to repeat: the cap counts *prefix* candidates
+only -- `prefix = not exact and ...` in `channels_worth_listing` -- so a
+channel whose login equals the lobby name is never capped however deep in the
+list it sits. `Subroza` -> `subroza` is an exact match and cannot be lost
+this way. The one detection a cap of 4 actually costs is `reduxx`, which sits
+at prefix ordinal 5.
+
+That is not a cheap loss. It takes the reachable confirmed-or-likely
+channels from 21 to 19, and counted the other way round -- which is the way
+that matters, because what we are choosing is how many streamers to walk
+past -- the ten we already miss become twelve. A 20% increase in misses to
+buy about 80 seconds is the wrong side of this project's own rule that
+speed may not be bought with recall, so the cap stays at 6.
 
 ---
 

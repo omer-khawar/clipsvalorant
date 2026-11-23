@@ -190,6 +190,21 @@ eighty cached bios out of a hundred still cost the same one request. The
 listings were 80% of the requests and nobody had looked. Before calling
 something the bottleneck, count the calls.
 
+**A library that asks for every core gets none of them on a shared host.**
+onnxruntime sizes its thread pool off `os.cpu_count()` and spins while it waits for
+work, so on a machine that reports cores it will not grant, every thread past the first
+competes for the one doing something. Measured through `vision.Reader` pinned to a
+single core, eight frames an arm: **2.03s a frame told `CLIPS_CPU=1`, 19.39s left to
+guess** -- and the deployed box has always read a frame in about 13s, which is this and
+nothing else. `cpu.budget()` is the only place that number comes from, and `CLIPS_CPU`
+is how a host says what it is really giving us, because nothing reports it: Oracle's
+micro shape advertises its vCPUs and throttles to an eighth of one, and a Fly shared
+vCPU is allowed 5ms in every 80ms once a burst balance of at most 500s has drained.
+ffmpeg is told the same number, since `PREFETCH` decoders each taking the core count is
+the identical mistake in a second library. None of this costs anything where it is not
+needed: reading a frame barely wants a second core -- twelve buy 1.6x -- so on a real
+machine the budget *is* the core count and nothing changes.
+
 **Hardware dominates everything.** One match costs ~4.7s on a 12-core laptop and ~34s on
 the 1/8 OCPU box. Before concluding that something got slower, check which machine the
 two numbers came from. Two separate wrong diagnoses in this repository's history were

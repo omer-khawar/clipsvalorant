@@ -18,6 +18,16 @@ primary_region = "iad"
   PORT = "8080"
   RIOT_REGION = "na"
 
+  # One, and not what `nproc` says, because a shared Machine is throttled
+  # rather than given fewer cores: Fly allows a shared vCPU 5ms in every 80ms
+  # once a burst balance of at most 500 seconds has drained, and the balance
+  # is pooled across the Machine's vCPUs. onnxruntime sizes its thread pool
+  # off the core count and spins while it waits, so being told the truth here
+  # is worth 9.5x - measured on one core, eight frames: 2.03s a frame against
+  # 19.39s. Raise it only alongside a `performance` size, which gets the whole
+  # 80ms and is the only shape where more threads are a real promise.
+  CLIPS_CPU = "1"
+
   # What the free trial does to a Machine: stops it five minutes after it
   # starts, whatever it is in the middle of, and no environment variable
   # announces that. So the app is told rather than left to infer it, and it
