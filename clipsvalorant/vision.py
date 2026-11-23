@@ -24,6 +24,7 @@ run over a feature most sweeps never reach.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -36,6 +37,7 @@ from . import cpu
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from types import ModuleType
 
 # Words Valorant paints on the screen that other games do not. Compared after
 # stripping punctuation and spaces, because OCR drops and invents both.
@@ -130,6 +132,36 @@ OCR_CACHE_MAX = 512
 OCR_SIDECAR_VERSION = 1
 
 
+# Where rapidocr looks up `SessionOptions` when it builds a session, in the
+# order worth trying. 1.4.4 made `utils` a package and moved the session
+# building into `utils.infer_engine`; 1.2.3, which this laptop has, keeps the
+# name in a flat `utils` module. Reaching for the wrong one is not a slower
+# scan - it is an AttributeError, and the deployed Machine answered every
+# candidate with "likely" and "not reading VODs: no OCR engine" because of it.
+_SESSION_OPTION_HOMES = (
+    "rapidocr_onnxruntime.utils.infer_engine",
+    "rapidocr_onnxruntime.utils",
+)
+
+
+def _session_options_home() -> "ModuleType | None":
+    """The module whose `SessionOptions` name rapidocr actually calls.
+
+    None means this version keeps it somewhere else again, and the honest
+    answer to that is to leave the engine alone rather than guess. A frame
+    read on the wrong number of threads is slow; a frame never read is a
+    streamer missed, and those are not the same cost.
+    """
+    for name in _SESSION_OPTION_HOMES:
+        try:
+            mod = importlib.import_module(name)
+        except Exception:
+            continue
+        if hasattr(mod, "SessionOptions"):
+            return mod
+    return None
+
+
 @contextmanager
 def _threads_capped() -> "Iterator[None]":
     """Hold onnxruntime to the threads this host will actually grant.
@@ -140,17 +172,16 @@ def _threads_capped() -> "Iterator[None]":
     pool spins while it waits. See cpu.py for the rest of that table.
 
     rapidocr builds its own SessionOptions and offers no way to pass one in,
-    so the class it imported is swapped for the length of the construction and
-    put back afterwards. Crude, and the alternative is a 6.3x penalty on every
-    machine small enough to need this project to be quick.
+    so the name it looks the class up under is swapped for the length of the
+    construction and put back afterwards. Crude, and the alternative is a 6.3x
+    penalty on every machine small enough to need this project to be quick.
     """
-    try:
-        from rapidocr_onnxruntime import utils
-    except ImportError:
+    home = _session_options_home()
+    if home is None:
         yield
         return
     want = cpu.budget()
-    real = utils.SessionOptions
+    real = home.SessionOptions
 
     def capped() -> object:
         opt = real()
@@ -159,11 +190,11 @@ def _threads_capped() -> "Iterator[None]":
         opt.inter_op_num_threads = 1
         return opt
 
-    utils.SessionOptions = capped
+    home.SessionOptions = capped
     try:
         yield
     finally:
-        utils.SessionOptions = real
+        home.SessionOptions = real
 
 
 class Reader:
@@ -191,7 +222,15 @@ class Reader:
             with _threads_capped():
                 self._engine = RapidOCR()
         except Exception:
-            self._engine = None
+            # The cap is an optimisation; the engine is the product. They used
+            # to share this `except`, so one AttributeError from the patch
+            # above cost the Machine OCR altogether - no error anywhere, every
+            # candidate stuck at "likely", confirmation impossible. Whatever
+            # goes wrong with the threads, build the engine anyway.
+            try:
+                self._engine = RapidOCR()
+            except Exception:
+                self._engine = None
 
     def read(self, path: Path) -> FrameRead | None:
         self._load()

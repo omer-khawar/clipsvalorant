@@ -153,42 +153,116 @@ def test_this_machines_ffmpeg_accepts_the_option_where_it_has_been_put(
 
 def test_the_ocr_engine_is_built_with_the_threads_the_host_will_grant(
         monkeypatch):
-    """rapidocr offers no way to pass session options, so the class is swapped.
+    """rapidocr offers no way to pass session options, so the name is swapped.
 
-    That is worth a test precisely because it is a monkeypatch: it depends on
-    rapidocr building its sessions from the name it imported, which a version
-    bump could quietly change into something this no longer reaches. The
-    symptom would be a scan that is nine times slower and no error anywhere.
+    Resolved through `_session_options_home` rather than a hardcoded module,
+    because the module moved: 1.2.3 keeps `SessionOptions` in a flat `utils`,
+    1.4.4 made `utils` a package and builds sessions in
+    `utils.infer_engine`. A test that names one of them passes on whichever
+    machine it was written on and says nothing about the other.
     """
-    utils = pytest.importorskip("rapidocr_onnxruntime.utils")
-    from clipsvalorant.vision import _threads_capped
+    pytest.importorskip("rapidocr_onnxruntime")
+    from clipsvalorant.vision import _session_options_home, _threads_capped
 
+    home = _session_options_home()
+    assert home is not None, "no module here looks like rapidocr's session home"
     monkeypatch.setenv("CLIPS_CPU", "2")
-    before = utils.SessionOptions
+    before = home.SessionOptions
     with _threads_capped():
-        opt = utils.SessionOptions()
+        opt = home.SessionOptions()
         assert opt.intra_op_num_threads == 2
         assert opt.inter_op_num_threads == 1
-    assert utils.SessionOptions is before, "left the library patched"
+    assert home.SessionOptions is before, "left the library patched"
 
 
-def test_the_session_options_class_is_restored_even_if_the_engine_explodes(
-        monkeypatch):
+def test_the_session_options_class_is_restored_even_if_the_engine_explodes():
     """A failed load must not leave another library's class replaced.
 
-    `Reader._load` catches everything, so an engine that cannot start is a
-    supported outcome - vision reports itself unavailable and every candidate
-    stops at "likely". What must not survive it is a patched SessionOptions,
-    which would then shape every session built anywhere in the process.
+    An engine that cannot start is a supported outcome - vision reports itself
+    unavailable and every candidate stops at "likely". What must not survive
+    it is a patched SessionOptions, which would then shape every session built
+    anywhere in the process.
     """
-    utils = pytest.importorskip("rapidocr_onnxruntime.utils")
-    from clipsvalorant.vision import _threads_capped
+    pytest.importorskip("rapidocr_onnxruntime")
+    from clipsvalorant.vision import _session_options_home, _threads_capped
 
-    before = utils.SessionOptions
+    home = _session_options_home()
+    assert home is not None
+    before = home.SessionOptions
     with pytest.raises(RuntimeError):
         with _threads_capped():
             raise RuntimeError("onnxruntime would not load")
-    assert utils.SessionOptions is before
+    assert home.SessionOptions is before
+
+
+def test_both_rapidocr_layouts_are_looked_in_deepest_first():
+    """The order is the contract, not just the membership.
+
+    1.4.4's `utils` package re-exports a good deal of what sits under it, so
+    if `SessionOptions` ever appears on the package as well, patching the
+    package would leave `infer_engine`'s own lookup untouched and the cap
+    would silently do nothing. Looking in the module that actually calls it
+    first is what makes the patch land.
+    """
+    from clipsvalorant import vision
+
+    homes = list(vision._SESSION_OPTION_HOMES)
+    assert "rapidocr_onnxruntime.utils.infer_engine" in homes
+    assert "rapidocr_onnxruntime.utils" in homes
+    assert (homes.index("rapidocr_onnxruntime.utils.infer_engine")
+            < homes.index("rapidocr_onnxruntime.utils"))
+
+
+def test_a_rapidocr_that_keeps_session_options_elsewhere_still_gets_an_engine(
+        monkeypatch):
+    """This is the bug that shipped, and it cost every confirmation.
+
+    The patch read `utils.SessionOptions` unguarded. On the Machine's 1.4.4
+    that is an AttributeError, `_load` caught it along with everything else,
+    and the scan reported "not reading VODs: no OCR engine" - no traceback,
+    no warning, 61 matches checked and nothing above "likely". A host where
+    the cap cannot be applied must still read frames, slowly.
+    """
+    rapidocr = pytest.importorskip("rapidocr_onnxruntime")
+    from clipsvalorant import vision
+
+    built: list[int] = []
+
+    class Stub:
+        def __init__(self, *_: object, **__: object) -> None:
+            built.append(1)
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", Stub)
+    monkeypatch.setattr(vision, "_SESSION_OPTION_HOMES",
+                        ("rapidocr_onnxruntime.no_such_module_at_all",))
+    assert vision.Reader().available is True
+    assert built == [1], "the engine was not built"
+
+
+def test_a_cap_that_raises_costs_speed_and_never_the_engine(monkeypatch):
+    """The cap and the engine must not share a failure path.
+
+    Whatever else changes in rapidocr, the fallback has to hold: anything at
+    all going wrong while arranging threads leaves us with a working reader
+    on the library's own defaults, because a frame read on the wrong number
+    of threads is slow and a frame never read is a streamer missed.
+    """
+    rapidocr = pytest.importorskip("rapidocr_onnxruntime")
+    from clipsvalorant import vision
+
+    built: list[int] = []
+
+    class Stub:
+        def __init__(self, *_: object, **__: object) -> None:
+            built.append(1)
+
+    def explode() -> None:
+        raise AttributeError("module 'x.utils' has no attribute 'SessionOptions'")
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", Stub)
+    monkeypatch.setattr(vision, "_threads_capped", explode)
+    assert vision.Reader().available is True
+    assert built == [1]
 
 
 def test_a_host_honest_about_its_cores_is_left_to_pick_its_own_threads(
