@@ -36,7 +36,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -147,6 +147,19 @@ WARM_VOD_WORKERS = 2 if cpu.budget() <= 2 else PLAYLIST_WORKERS
 # past this the match it was warming for is being read already and the
 # broadcasts it wanted have been resolved by whoever needed them.
 WARM_VOD_WAIT_S = 60.0
+
+# Only the next match is warmed, and the temptation is to warm six, because
+# the sequence says depth one rarely helps: of the fifteen matches in a cold
+# scan that open a broadcast, eight follow a match that cost 0.8s, which
+# cannot hide a 2.4s resolve. Warming six ahead does land them - the
+# broadcasts the match loop paid for inline fell from 7 to 3 - and it was
+# still a clear loss, because what it pulls forward is not the resolve but
+# the Twitch listing requests behind it. Those are 80% of a scan's requests
+# and already run at about 725 points a minute against a bucket of 800, so
+# issuing them earlier does not make them cheaper, it makes them collide:
+# four quota pauses, two of them 58s, the first 36s into the scan, and
+# 290.0s against 258.5-277.8s for depth one. Nothing is wrong with the
+# lookahead; there is simply no headroom to spend. See OPEN.md section 9.
 
 # How long after a broadcast people are still cutting clips out of its VOD.
 CLIP_LOOKAHEAD_DAYS = 14
@@ -931,7 +944,12 @@ def _warm_vods(lookups: "Lookups", watcher, row, my_name: str, my_tag: str,
         if after is not None:
             try:
                 channels = after.result(timeout=WARM_VOD_WAIT_S)
-            except Exception:
+            except (Exception, CancelledError):
+                # CancelledError derives from BaseException, not Exception,
+                # so `except Exception` lets it past - and a scan shutting
+                # down cancels exactly these futures while this thread is
+                # sitting on one, which makes it the common path rather than
+                # the exotic one.
                 return
         else:
             channels = None
@@ -2235,7 +2253,7 @@ def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
         if ahead is not None:
             try:
                 ahead.result(timeout=PREFETCH_WAIT_S)
-            except Exception:
+            except (Exception, CancelledError):
                 log.debug("prefetch for this match did not land",
                           exc_info=True)
             ahead = None

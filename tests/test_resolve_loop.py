@@ -1058,3 +1058,25 @@ def test_a_small_host_resolves_fewer_playlists_at_once():
     assert resolve_mod.WARM_VOD_WORKERS == (
         2 if cpu.budget() <= 2 else resolve_mod.PLAYLIST_WORKERS
     )
+
+
+def test_a_cancelled_warm_does_not_escape_as_an_exception():
+    """`CancelledError` is not an `Exception`, and this is its common path.
+
+    A scan shutting down cancels the warming futures while the playlist
+    thread is sitting on one, so `except Exception` - which is what both
+    waits used to say - lets it straight past. Nothing crashes, because
+    nobody reads those futures, but "a hint must never fail a scan" was only
+    true by luck.
+    """
+    from concurrent.futures import Future
+
+    from clipsvalorant import resolve as resolve_mod
+
+    cancelled: "Future" = Future()
+    assert cancelled.cancel(), "a fresh future should be cancellable"
+
+    watcher = _WarmWatcher()
+    resolve_mod._warm_vods(_Lookups({}), watcher, {"raw_json": "{}"},
+                           "TestMe", "0001", cancelled)
+    assert watcher.frames.asked == []
