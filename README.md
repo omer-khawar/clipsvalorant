@@ -190,8 +190,9 @@ wants a real hostname in its `parent` parameter, and `localhost` only works beca
 Twitch makes an exception for it.
 
 `fly.toml` is still here and still works. Fly is where this ran first, and the move off
-it was not Fly's fault — Oracle's free tier is a whole machine with a disk, and this
-needs CPU more than it needs anything else.
+it was not Fly's fault — Oracle's free tier is a whole machine with a disk, and a
+disk is what this needs. The CPU reasoning that used to be here was wrong; see *And
+then the part that was mostly a bug after all* below.
 
 ### The queue
 
@@ -293,12 +294,18 @@ Then `fly open`. After that, every change is
   start than the ones after it.
 - **The line is shared, and so is the key.** Everyone's scans go through one HenrikDev
   key at 30 requests a minute. A bigger tier makes each scan faster; it does not make
-  them parallel, because `WORKERS` is still 1. Raise it only if the key's limit really
-  has moved, and expect the machine's CPU to become the next ceiling.
-- **A shared CPU is a slow OCR.** Confirmation reads frames through ffmpeg and
-  onnxruntime, and `shared-cpu-1x` does that several times slower than your desktop.
-  `fly scale vm shared-cpu-2x` if scans drag; remove the `[[vm]]` block from `fly.toml`
-  first, or the next deploy resets the size.
+  them parallel, because `WORKERS` is still 1. It is also no longer where the time
+  goes: HenrikDev is 33 of a scan's 3,544 requests and its calls run on a thread
+  beside the frames. The ceiling after it is Twitch, at 800 points a minute, which
+  no tier of anyone else's key moves.
+- **`CLIPS_CPU` must match what the Machine is really granted, which is 1.** A shared
+  vCPU gets 5ms in every 80ms once its burst balance is spent, and onnxruntime sizes
+  its thread pool off the core count regardless: told one thread it reads a frame in
+  2.03s, left to guess it takes 19.39s. `fly scale vm shared-cpu-2x` does not change
+  that — the quota is pooled across a Machine's vCPUs rather than granted per vCPU —
+  so raise `CLIPS_CPU` only alongside a `performance` size, which is the only shape
+  with a 100% baseline and is barred on the Free plan. Remove the `[[vm]]` block from
+  `fly.toml` before scaling, or the next deploy resets the size.
 
 ---
 
@@ -679,10 +686,11 @@ fast partly because its alias database is shared across everybody who uses it, s
 lobbies are a lookup rather than a search. This one starts empty and per-account, and
 only `alias` rows accumulated from previous runs close that gap.
 
-#### And then the part that was not the code at all
+#### And then the part that was mostly a bug after all
 
 Every saving above was measured on one machine. The same code then moved to another and
-ran seven times slower, and two days went into looking for the bug. There was no bug:
+ran seven times slower, and two days went into looking for the bug. The conclusion was
+that there wasn't one:
 
 | | 12-core laptop | 1/8 OCPU free tier |
 |---|---|---|
@@ -692,13 +700,27 @@ ran seven times slower, and two days went into looking for the bug. There was no
 
 Same code, same keys, same queue depth. The laptop figures come from the `ingested_at`
 and `last_resolved_at` columns of a real 100-match scan, which is why they can be
-checked rather than remembered. Layer 5 is OCR and OCR is pure CPU, so an eighth of a
-core is exactly what it sounds like.
+checked rather than remembered.
+
+That conclusion was wrong, and nobody measured it until 2026-11-22. "Layer 5 is OCR and
+OCR is pure CPU, so an eighth of a core is exactly what it sounds like" is a reasonable
+sentence that happens to be false. Reading a frame barely uses the cores it is given:
+held to one thread on one core it takes 1.34s against 0.85s with twelve, so twelve
+times the hardware buys 1.6x. What costs 6.3x is *asking* for twelve threads and being
+granted one, which is what onnxruntime does by default — it sizes its pool off
+`os.cpu_count()`, and the micro shape advertises vCPUs it is then throttled away from.
+Through the real `Reader` pinned to one core: 2.03s a frame told the truth, 19.39s left
+to guess. The box's 13.2s was that, and `CLIPS_CPU` is the fix.
+
+A cold scan on one core with `CLIPS_CPU=1` takes 417.9s over 90 matches against 310.7s
+over 91 on all twelve, and finds the identical four encounters. One core is worth 36%,
+not seven times.
 
 Worth writing down because of how it presents: a scan that takes an hour, pauses for a
 minute at a time while a rate limit refills, and finishes with fewer confirmations than
 you expected looks precisely like a scanner that is broken. It is worth knowing which
-machine a timing came off before believing a profile.
+machine a timing came off before believing a profile — and worth asking what the
+libraries on it believe they were given.
 
 #### The scan that had nothing left to find, and did it all again
 

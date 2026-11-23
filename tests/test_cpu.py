@@ -104,11 +104,51 @@ def test_the_thread_count_reaches_the_decoder_and_not_just_the_encoder(
         return Done()
 
     monkeypatch.setattr("clipsvalorant.vod.subprocess.run", fake_run)
+    monkeypatch.setenv("CLIPS_CPU", "1")
     FrameReader._run_ffmpeg(["-i", "whatever.m3u8", "-ss", "4.000"],
                             tmp_path / "f.png")
 
     args = seen[0]
     assert args.index("-threads") < args.index("-i"), args
+
+
+def test_this_machines_ffmpeg_accepts_the_option_where_it_has_been_put(
+        monkeypatch, tmp_path):
+    """Option placement is what this repository has already got wrong once.
+
+    `-ss` had to move after `-i` because ffmpeg 5.1 -- what the deployed image
+    has, and not what a developer machine has -- cannot seek into a lone fMP4
+    fragment. The failure was silent: nothing written, nothing raised, every
+    frame missing and every candidate stuck at "likely". `-threads` before
+    `-i` is much older syntax and ought to be safe everywhere, but "ought to"
+    is exactly what shipped the last one, so this runs the real binary with
+    the real argument shape and insists a frame comes out of it.
+
+    mpeg4 rather than libx264 for the source clip: every ffmpeg build has it,
+    and what is under test is the argument, not the codec.
+    """
+    import shutil
+    import subprocess
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("no ffmpeg on PATH")
+
+    clip = tmp_path / "clip.mp4"
+    made = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10",
+         "-t", "1", "-c:v", "mpeg4", str(clip)],
+        capture_output=True)
+    if made.returncode or not clip.exists():
+        pytest.skip("this ffmpeg cannot generate a test clip")
+
+    import os
+    if (os.cpu_count() or 1) < 2:
+        pytest.skip("nothing to throttle on a single-core host")
+    monkeypatch.setenv("CLIPS_CPU", "1")
+    got = FrameReader._run_ffmpeg(["-i", str(clip), "-ss", "0.5"],
+                                  tmp_path / "frame.png")
+    assert got is not None, "ffmpeg wrote no frame with the arguments we send"
+    assert got.stat().st_size > 1024
 
 
 def test_the_ocr_engine_is_built_with_the_threads_the_host_will_grant(
@@ -149,3 +189,42 @@ def test_the_session_options_class_is_restored_even_if_the_engine_explodes(
         with _threads_capped():
             raise RuntimeError("onnxruntime would not load")
     assert utils.SessionOptions is before
+
+
+def test_a_host_honest_about_its_cores_is_left_to_pick_its_own_threads(
+        monkeypatch, tmp_path):
+    """ffmpeg is better at sizing its own decode than we are.
+
+    The point of the budget is to correct a host that advertises cores it
+    will not grant. Where there is nothing to correct, passing `-threads` is
+    a change with no justification behind it, and the only thing a change
+    with no justification can do to a scan's wall clock is make it worse.
+    """
+    seen: list[list[str]] = []
+
+    class Done:
+        returncode = 0
+
+    def fake_run(args, **_):
+        seen.append(list(args))
+        from pathlib import Path
+        Path(args[args.index("-y") + 1]).write_bytes(b"x" * 2048)
+        return Done()
+
+    monkeypatch.setattr("clipsvalorant.vod.subprocess.run", fake_run)
+    monkeypatch.delenv("CLIPS_CPU", raising=False)
+    FrameReader._run_ffmpeg(["-i", "whatever.m3u8"], tmp_path / "f.png")
+
+    assert "-threads" not in seen[0], seen[0]
+
+
+def test_a_throttled_host_is_the_one_that_gets_the_override(monkeypatch):
+    """`throttled` is the whole distinction, so it is worth pinning directly."""
+    import os
+    monkeypatch.delenv("CLIPS_CPU", raising=False)
+    assert not cpu.throttled()
+    monkeypatch.setenv("CLIPS_CPU", str(max(1, (os.cpu_count() or 1)) + 1))
+    assert not cpu.throttled(), "asking for more than there is is not throttling"
+    if (os.cpu_count() or 1) > 1:
+        monkeypatch.setenv("CLIPS_CPU", "1")
+        assert cpu.throttled()

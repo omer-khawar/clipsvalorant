@@ -45,3 +45,23 @@ def budget() -> int:
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
     return max(1, os.cpu_count() or 1)
+
+
+def throttled() -> bool:
+    """Is this host granting us less than it advertises?
+
+    The distinction earns its place because the two libraries are not alike.
+    onnxruntime has to be told the number either way - its own default is the
+    core count, which is the thing being corrected - but ffmpeg's default is
+    to work the number out itself, and it is better at that than we are.
+
+    Measured the hard way: a cold twelve-core scan with `-threads 12` passed
+    explicitly read a frame in 1.639s against 0.931s for one that left ffmpeg
+    alone. Those two runs had wildly different network weather - the broadcast
+    listings were three times quicker in the second - so the comparison does
+    not settle anything by itself, which is exactly why the override is now
+    confined to the case it was written for. On a host that is honest about
+    its cores there is no lie to correct, so nothing is passed and nothing can
+    regress.
+    """
+    return budget() < max(1, os.cpu_count() or 1)

@@ -407,17 +407,18 @@ class FrameReader:
 
     @staticmethod
     def _run_ffmpeg(args: list[str], dest: Path) -> Path | None:
-        # Told, rather than left to take the core count. Decoding ten seconds
-        # of 720p60 does scale with threads - measured on a generated segment,
-        # seeking 8.5s in, 0.26s with twelve against 0.81s with one - so this
-        # is not free on a big machine, where the budget is the core count and
-        # nothing changes. It matters on a small one, where PREFETCH decoders
-        # each claiming twelve threads compete with the OCR they exist to
-        # feed, and the OCR is what the scan is waiting for.
+        # Only on a host that reports cores it will not grant. ffmpeg works
+        # the number out itself and is better at it than we are - decoding ten
+        # seconds of 720p60 measured 0.26s left alone against 0.81s held to
+        # one thread, on a generated segment seeking 8.5s in - so overriding
+        # it where there is nothing to correct is a regression waiting to
+        # happen. Where there *is* something to correct, PREFETCH decoders
+        # each taking the advertised core count are competing for the one core
+        # the OCR needs, and the OCR is what the scan is waiting for.
+        cap = ["-threads", str(cpu.budget())] if cpu.throttled() else []
         try:
             subprocess.run(
-                ["ffmpeg", "-nostdin", "-loglevel", "error",
-                 "-threads", str(cpu.budget()), *args,
+                ["ffmpeg", "-nostdin", "-loglevel", "error", *cap, *args,
                  "-frames:v", "1", "-y", str(dest)],
                 capture_output=True, timeout=FRAME_TIMEOUT_S,
             )
