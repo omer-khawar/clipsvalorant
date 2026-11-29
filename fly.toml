@@ -52,10 +52,19 @@ primary_region = "iad"
   force_https = true
 
   # This does not do what it was written to do, and the Machine's event log is
-  # where that showed up. The queue lives in memory, so a Machine that stops
-  # takes the line with it and kills the scan that was running, which is why
-  # `min_machines_running` is 1. Fly stops it anyway, five minutes after the
-  # proxy starts it, with no traffic in between.
+  # where that showed up. A Machine that stops takes the line with it, which
+  # is why `min_machines_running` is 1. Fly stops it anyway, five minutes
+  # after the proxy starts it, with no traffic in between.
+  #
+  # The scan that was running no longer dies with it. It is written down when
+  # it starts and picked back up on the next boot under the same ticket, so
+  # the page being polled carries on rather than being offered a restart -
+  # see `scan_in_flight` in schema_shared.sql. Measured with three hard kills
+  # 90 seconds apart: all 92 matches of a 14-day window resolved, 93 starts
+  # recorded against them. That makes the stop survivable, not harmless: the
+  # boot costs about seven seconds and every window re-does the account
+  # lookup, so this is still a reason to turn autostop off rather than a
+  # replacement for doing so.
   #
   # Fly's proxy reference says that where a region holds a single Machine it
   # "checks if the Machine has any traffic; if the Machine has no traffic (a

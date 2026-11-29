@@ -1479,3 +1479,390 @@ def test_an_unlimited_host_says_so_rather_than_saying_nothing(cfg, monkeypatch):
         queue.close()
     assert "host_stops_in" in snap
     assert snap["host_stops_in"] is None
+
+
+# ------------------------------- picking a scan up after the host stops it
+
+
+class _Held:
+    """A runner that starts and then does not finish until it is let go.
+
+    A queue always has at least one worker, so a runner that returns at once
+    would complete a restored scan before a test could look at it - and
+    completing it clears the very row under test. Holding the scan open is
+    what being mid-scan looks like.
+    """
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.let_go = threading.Event()
+        self.ran: list[str] = []
+
+    def __call__(self, cfg, job, **options):
+        self.ran.append(job.id)
+        self.started.set()
+        self.let_go.wait(10)
+
+
+def _in_flight(cfg):
+    """What the machine has written down about scans that were running."""
+    with db.session(cfg.db_path) as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT ticket, riot_id, options, resumes, progress "
+            "FROM shared.scan_in_flight"
+        )]
+
+
+def test_a_scan_that_reaches_an_end_leaves_nothing_to_pick_up(cfg):
+    """The row is a dead man's switch, so finishing has to clear it.
+
+    If a completed scan left its row behind, the next boot would start it
+    again - and the boot after that - on an account whose matches are all
+    resolved, which spends a window arriving at the answer already on disk.
+    """
+    queue = web.Queue(cfg, lambda *a, **k: None)
+    try:
+        job = queue.submit("Someone#NA1", client="c", days=7)
+        for _ in range(300):
+            if job.state == "done":
+                break
+            time.sleep(0.01)
+        assert job.state == "done", job.state
+        assert _in_flight(cfg) == []
+    finally:
+        queue.close()
+
+
+def test_a_scan_whose_process_vanished_is_left_on_disk(cfg):
+    """What a stopped process leaves behind, which is the whole signal.
+
+    The runner does not return here, which is what the host's timer looks
+    like from the queue's point of view: no end state, no release, and a row
+    still sitting there with everything needed to ask again.
+    """
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        job = queue.submit("Someone#NA1", client="c", days=7, mode="competitive")
+        assert held.started.wait(5), "the runner never started"
+        left = _in_flight(cfg)
+        assert [r["ticket"] for r in left] == [job.id]
+        assert json.loads(left[0]["options"]) == {"days": 7, "mode": "competitive"}
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_an_interrupted_scan_comes_back_under_the_same_ticket(cfg):
+    """The ticket is what makes picking up invisible to the page.
+
+    The browser polls one ticket every nine hundred milliseconds. Give the
+    resumed scan a new one and that page sees its scan vanish and has to be
+    told about it; keep it and the progress bar simply carries on. A new
+    ticket is also a second scan as far as the one-per-client rule goes.
+    """
+    held = _Held()
+    job = web.Job(id="the-ticket-the-browser-holds", riot_id="Someone#NA1",
+                  key="", client="c", options={"days": 7})
+    web._flight_claim(cfg, job)
+
+    queue = web.Queue(cfg, held)
+    try:
+        assert held.started.wait(5), "the interrupted scan was not picked up"
+        assert held.ran == ["the-ticket-the-browser-holds"]
+        snap = queue.snapshot("the-ticket-the-browser-holds")
+        assert snap["state"] == "running"
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_picking_up_counts_the_goes_across_the_restart(cfg):
+    """The ceiling is useless if the count dies with the process it bounds."""
+    held = _Held()
+    with db.session(cfg.db_path):
+        pass
+    job = web.Job(id="t", riot_id=f"{cfg.riot_name}#{cfg.riot_tag}", key="",
+                  client="c", options={"days": 7}, resumes=3)
+    web._flight_claim(cfg, job)
+    # After the claim, so the window this stands in for is one that got
+    # somewhere - otherwise the progress guard refuses it and this would be
+    # testing that instead.
+    with db.session(cfg.db_path) as conn:
+        conn.execute(
+            "INSERT INTO match (id, started_at, started_at_epoch, "
+            "                   ingested_at, raw_json) "
+            "VALUES ('m1', '2026-11-01T00:00:00Z', 1762000000, "
+            "        '2026-11-01T02:00:00Z', '{}')")
+
+    queue = web.Queue(cfg, held)
+    try:
+        assert held.started.wait(5)
+        assert _in_flight(cfg)[0]["resumes"] == 4
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_a_scan_nobody_has_seen_for_long_enough_is_not_revived(cfg):
+    """A browser closed last night is not an interruption.
+
+    Reviving it would start a scan under whoever opens the page next, which
+    is both a surprise to them and a spend of their place in the queue.
+    """
+    job = web.Job(id="old", riot_id="Someone#NA1", key="", client="c",
+                  options={"days": 7})
+    web._flight_claim(cfg, job)
+    with db.session(cfg.db_path) as conn:
+        conn.execute(
+            "UPDATE shared.scan_in_flight SET started_epoch = ? WHERE ticket = ?",
+            (int(time.time()) - web.RESUME_FRESH_S - 60, "old"))
+
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        assert not held.started.wait(0.5), "an abandoned scan was started"
+        assert _in_flight(cfg) == [], "a scan refused should also be forgotten"
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_a_scan_picked_up_too_often_stops_being_picked_up(cfg):
+    """A ceiling that does not depend on being able to measure anything.
+
+    The progress check is the better guard, but it needs two counts it can
+    trust. This one needs nothing, which is why it is what holds when the
+    account database cannot be read at all.
+    """
+    job = web.Job(id="again", riot_id="Someone#NA1", key="", client="c",
+                  options={"days": 7}, resumes=web.MAX_RESUMES)
+    web._flight_claim(cfg, job)
+
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        assert not held.started.wait(0.5), "a scan past its ceiling was started"
+        assert _in_flight(cfg) == []
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_a_window_that_finished_nothing_is_not_tried_again(cfg):
+    """The shape that would otherwise loop until the ceiling.
+
+    A scan that cannot get through its first match - or cannot finish
+    ingesting inside one window - makes no progress however often it is
+    picked up, and every go costs a whole window and the quota it spends.
+    One wasted window is where this stops.
+    """
+    with db.session(cfg.db_path):
+        pass
+    job = web.Job(id="stuck", riot_id=f"{cfg.riot_name}#{cfg.riot_tag}",
+                  key="", client="c", options={"days": 7}, resumes=2)
+    web._flight_claim(cfg, job)
+    assert _in_flight(cfg)[0]["progress"] == 0, "nothing done is a real zero"
+
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        assert not held.started.wait(0.5), "a scan going nowhere was started"
+        assert _in_flight(cfg) == []
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_a_window_that_got_somewhere_is_tried_again(cfg):
+    """The other half of the same rule, or the guard is just a ban.
+
+    Without this the test above passes on code that never resumes anything.
+    """
+    with db.session(cfg.db_path):
+        pass
+    mine = f"{cfg.riot_name}#{cfg.riot_tag}"
+    job = web.Job(id="moving", riot_id=mine, key="", client="c",
+                  options={"days": 7}, resumes=2)
+    web._flight_claim(cfg, job)
+    with db.session(cfg.db_path) as conn:
+        conn.execute(
+            "INSERT INTO match (id, started_at, started_at_epoch, "
+            "                   ingested_at, raw_json) "
+            "VALUES ('m1', '2026-11-01T00:00:00Z', 1762000000, "
+            "        '2026-11-01T02:00:00Z', '{}')")
+
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        assert held.started.wait(5), "a scan that was getting somewhere stopped"
+        assert held.ran == ["moving"]
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_a_progress_count_that_cannot_be_taken_is_not_no_progress(cfg,
+                                                                  monkeypatch):
+    """"We could not look" and "nothing happened" must not collapse.
+
+    Not hypothetical: a process killed mid-write leaves the account database
+    with a journal to replay, a read-only connection is not allowed to
+    replay one and answers `disk I/O error`, and that is exactly the moment
+    this gets asked. Reading it as zero would make a scan that had got
+    through half its matches look like one that had got nowhere, so the
+    guard against reviving hopeless scans would throw away working ones.
+    """
+    job = web.Job(id="halfway", riot_id="Someone#NA1", key="", client="c",
+                  options={"days": 7}, resumes=2)
+    monkeypatch.setattr(web, "_flight_progress", lambda *a, **k: None)
+    web._flight_claim(cfg, job)
+    assert _in_flight(cfg)[0]["progress"] is None, "unknown must store as null"
+
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        assert held.started.wait(5), (
+            "a scan was discarded on a question nobody could answer"
+        )
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_progress_counts_both_halves_of_a_scan(cfg):
+    """A window can be spent entirely on ingest, and that is progress.
+
+    Counting only resolved matches would call a window that fetched fifty
+    matches and resolved none a failure, and refuse to carry on with the
+    very scan that was working through the expensive half.
+    """
+    mine = f"{cfg.riot_name}#{cfg.riot_tag}"
+    with db.session(cfg.db_path) as conn:
+        conn.execute(
+            "INSERT INTO match (id, started_at, started_at_epoch, "
+            "                   ingested_at, raw_json) "
+            "VALUES ('m1', '2026-11-01T00:00:00Z', 1762000000, "
+            "        '2026-11-01T02:00:00Z', '{}')")
+    assert web._flight_progress(cfg, mine) == 1
+
+    with db.session(cfg.db_path) as conn:
+        conn.execute("UPDATE match SET last_resolved_at = '2026-11-01T01:00:00Z'")
+    assert web._flight_progress(cfg, mine) == 2
+
+
+def test_an_account_with_no_database_yet_is_a_real_zero(cfg):
+    """Nothing to read and nothing read are different, and this one is zero.
+
+    The first window of a brand new Riot ID starts with no file at all, and
+    that has to be a count rather than an unknown, or the progress check
+    could never apply to the scans it exists for.
+    """
+    assert web._flight_progress(cfg, "NobodyHereYet#NA1") == 0
+
+
+def test_a_resumed_scan_goes_in_front_of_whoever_is_waiting(cfg):
+    """It was already running, and what is left of it is the shorter job.
+
+    Behind a queue it would wait out somebody else's whole scan before
+    finishing the few matches it had left, and the browser watching it would
+    sit on a progress bar that had stopped moving for minutes.
+    """
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        queue.submit("First#NA1", client="first", days=7)
+        assert held.started.wait(5)
+        later = queue.submit("Later#NA1", client="someone-else", days=7)
+        job = web.Job(id="interrupted", riot_id="Someone#NA1", key="",
+                      client="c", options={"days": 7})
+        back = queue.restore({"ticket": job.id, "riot_id": job.riot_id,
+                              "client": job.client, "options": job.options,
+                              "started_epoch": int(time.time()),
+                              "resumes": 0, "progress": 0})
+        assert [j.id for j in queue._waiting] == [back.id, later.id]
+    finally:
+        held.let_go.set()
+        queue.close()
+
+
+def test_a_shared_cache_without_the_table_still_runs_a_scan(cfg, monkeypatch):
+    """Resuming is a convenience and the scan is the product.
+
+    Every installation before this one had no such table, and a machine
+    where the row cannot be written has to behave like those did rather
+    than refuse to scan.
+    """
+    def no_table(*_a, **_k):
+        raise sqlite3.OperationalError("no such table: shared.scan_in_flight")
+
+    monkeypatch.setattr(web.db, "session", no_table)
+    ran: list[str] = []
+    queue = web.Queue(cfg, lambda c, j, **k: ran.append(j.riot_id))
+    try:
+        job = queue.submit("Someone#NA1", client="c", days=7)
+        for _ in range(300):
+            if job.state == "done":
+                break
+            time.sleep(0.01)
+        assert ran == ["Someone#NA1"], "the scan did not run"
+    finally:
+        queue.close()
+
+
+def test_the_workers_are_daemon_threads_because_the_switch_needs_it(cfg):
+    """The dead man's switch is only dead if nobody tidies up after it.
+
+    Measured on this Python: a daemon thread's `finally` does not run at
+    interpreter shutdown, CPython freezes the thread instead. That is what
+    leaves the row behind when the host stops the process. Make these
+    non-daemon and the `finally` in `_work` would delete the row on the way
+    out of a graceful stop - and Fly's stop is graceful, `exit_code=0
+    requested_stop=true` - so every scan would go back to being lost with
+    nothing in the logs to say why.
+    """
+    queue = web.Queue(cfg, lambda *a, **k: None)
+    try:
+        assert queue._threads, "a queue with no workers runs nothing"
+        assert all(t.daemon for t in queue._threads)
+    finally:
+        queue.close()
+
+
+def test_a_scan_that_fails_or_is_stopped_is_not_picked_up_again(cfg):
+    """Only a vanished process is an interruption.
+
+    A scan that raised will raise again, and a scan somebody stopped on
+    purpose is the clearest possible statement that they do not want it.
+    Reviving either on the next boot would be the worst kind of surprise:
+    one wastes a window, the other overrides a person.
+    """
+    def explode(*_a, **_k):
+        raise RuntimeError("the region was wrong")
+
+    queue = web.Queue(cfg, explode)
+    try:
+        job = queue.submit("Someone#NA1", client="c", days=7)
+        for _ in range(300):
+            if job.state == "error":
+                break
+            time.sleep(0.01)
+        assert job.state == "error", job.state
+        assert _in_flight(cfg) == []
+    finally:
+        queue.close()
+
+    held = _Held()
+    queue = web.Queue(cfg, held)
+    try:
+        job = queue.submit("Someone#NA1", client="c", days=7)
+        assert held.started.wait(5)
+        queue.cancel(job.id, client="c")
+        held.let_go.set()
+        for _ in range(300):
+            if job.state != "running":
+                break
+            time.sleep(0.01)
+        assert _in_flight(cfg) == [], "a scan stopped on purpose came back"
+    finally:
+        queue.close()

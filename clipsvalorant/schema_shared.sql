@@ -85,3 +85,46 @@ CREATE TABLE IF NOT EXISTS alias (
     confirmed_at    TEXT NOT NULL,
     PRIMARY KEY (riot_name COLLATE NOCASE, riot_tag COLLATE NOCASE, channel_id)
 );
+
+-- A scan that was running when the process went away.
+--
+-- The queue itself is in memory on purpose, and for a host that restarts by
+-- accident that is the right call: handing somebody back a place in a line
+-- whose running scan died with the process is worse than telling them to ask
+-- again. The deployed Machine is not that host. Fly Proxy stops it exactly
+-- 300 seconds after it starts, whatever it is in the middle of - measured
+-- five times running on 8911330c421e68, to the second - so for any scan of
+-- an account nobody has looked at before, being interrupted is not the
+-- exception, it is the plan.
+--
+-- So one row, written when a scan starts and deleted when it ends. Anything
+-- left behind is a scan whose process did not reach the end, and `options`
+-- is what it takes to ask the same question again. A dead man's switch
+-- rather than a heartbeat: there is nothing to keep up to date, and the row
+-- being there at all is the whole signal.
+--
+-- Shared rather than per account because the question "was anything running
+-- here" belongs to the machine, and the recovery happens before anybody has
+-- said which account they are interested in.
+CREATE TABLE IF NOT EXISTS scan_in_flight (
+    ticket          TEXT PRIMARY KEY,       -- the same one the browser polls
+    riot_id         TEXT NOT NULL,
+    client          TEXT NOT NULL DEFAULT '',
+    options         TEXT NOT NULL,          -- JSON, replayed verbatim
+    started_at      TEXT NOT NULL,
+    started_epoch   INTEGER NOT NULL,
+    -- How many times this scan has already been picked up, so a scan that
+    -- can never finish cannot be revived forever.
+    resumes         INTEGER NOT NULL DEFAULT 0,
+    -- Matches ingested plus matches resolved, as of the moment this window
+    -- began. A window that leaves it unchanged accomplished nothing, and
+    -- picking that scan up again would spend another window finding out.
+    --
+    -- Nullable, and the null means "we could not count". A hard kill can
+    -- leave the account database with a hot journal that a read-only
+    -- connection is not allowed to replay - it answers `disk I/O error` -
+    -- and reading that as a count of zero would turn "we could not look"
+    -- into "nothing happened", which is the one reading that refuses to
+    -- resume a scan that was in fact getting somewhere.
+    progress        INTEGER
+);

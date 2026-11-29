@@ -34,8 +34,12 @@ ssh ubuntu@<the box> 'cd /opt/clipsvalorant && git pull && sudo systemctl restar
 About 40 seconds for a Python change, because the Dockerfile installs dependencies
 before it copies source. Touching `pyproject.toml` reinstalls onnxruntime and opencv and
 costs five minutes. The site answers 502 for a few seconds during a restart while the
-app imports onnxruntime; it clears itself. A restart also drops any scan in progress,
-because the queue is in memory.
+app imports onnxruntime; it clears itself. A restart drops the *queue*, which is in
+memory, but no longer drops the scan that was running: `scan_in_flight` in the shared
+database is written when a scan starts and deleted when it ends, so a row left behind
+is picked up on the next boot under the same ticket. A deploy mid-scan therefore
+resumes that scan rather than losing it — which also means a deploy will not stop a
+scan you wanted stopped.
 
 Secrets live in `deploy/.env` on the box and are not in the repository. `data/` and
 `*.db` are gitignored and hold real Riot IDs; keep them out of commits and out of

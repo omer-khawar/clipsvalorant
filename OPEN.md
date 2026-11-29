@@ -882,3 +882,104 @@ six was buying may have been a single broadcast.
   one core the OCR engine is the scan. The only lossless lever anyone has
   found there is section 7's upside-down check, and it changes the text on 30
   of 70 frames in both directions, so it needs the replay rather than a flag.
+
+---
+
+## 10. The host's timer is survivable, and the scan no longer dies with it
+
+**What was asked for:** the five-minute stop is not going away - a card does
+not remove it (section 8) and turning autostop off is a bill - so the scan
+has to live through it instead of fitting inside it.
+
+**What already worked.** Every match commits as it finishes, and the two
+attempt counters were built for exactly this: `resolve_finished` with
+`MAX_ATTEMPTS = 5` for looks that reached the end, and `resolve_attempts`
+with the deliberately weaker `MAX_STARTS = 12` for starts, whose comment
+already named "a host that stops the app on a five-minute timer". The
+browser also remembered the scan in `localStorage` and offered to pick it up.
+
+**What did not.** The offer needed a person to click it, once per
+interruption, and the queue - including the scan that was running - was in
+memory. So a scan survived only if somebody was watching and pressed the
+button.
+
+### A dead man's switch, not a heartbeat
+
+`scan_in_flight` in the shared database is written when a scan starts and
+deleted when it ends. A row still there is a scan whose process did not
+reach the end, and it carries what it takes to ask the same question again.
+On the next boot that scan is queued again **under the same ticket**, which
+is the part that matters: the browser polls one ticket every 900ms, so the
+page the scan vanished from simply carries on. Recovery runs inside
+`Queue.__init__`, and the queue is built by the first request that touches
+it - which is the browser's own poll, the same request that woke the Machine
+- so by the time that poll is answered the scan is already running again.
+
+Nothing updates the row while the scan runs, so there is nothing to keep up
+to date and nothing to get wrong.
+
+**It rests on the workers being daemon threads, and that was measured rather
+than assumed.** A daemon thread's `finally` does not run at interpreter
+shutdown - CPython freezes the thread instead of unwinding it - so the
+`finally` that deletes the row does not get to run on the way out. This is
+not a detail: Fly's stop is *graceful*, `exit_code=0 requested_stop=true`,
+so a non-daemon worker would tidy the row away on every stop and resuming
+would quietly never happen on the one host it exists for. There is a test
+pinning the threads as daemons and saying why.
+
+### Measured: three hard kills against one clean run
+
+`aliii#2008`, 14 days, competitive, one core, a fresh account database and
+the machine's Twitch cache copied in. The interrupted arm is real child
+processes killed with no warning every 90 seconds - harsher than the host,
+which at least exits cleanly.
+
+    arm                 matches  resolved  starts  conf  likely  rejected   wall
+    one clean run            92        92      92     0       0      2845  244.2s
+    killed 3x at 90s         92        92      93     0       0      2833  276.8s
+
+**All 92 matches resolved either way, and 93 starts against 92 matches** -
+one repeated match in total across three kills, which is the attempt being
+recorded before the work rather than after. The 13% on the wall clock is
+three extra boots and three extra account lookups, and it buys a scan that
+finishes at all.
+
+### Two things the measurement found that the design had wrong
+
+**A hard kill leaves a journal that a read-only connection may not replay.**
+Window 2 of the interrupted arm could not be counted at all: `disk I/O
+error`. The progress guard - the rule that refuses to revive a scan whose
+last window finished nothing - reads a count of the account's matches, and
+reading that failure as a count of zero would have made a scan that had got
+through half its matches look exactly like one that had got nowhere. So the
+guard would have thrown away the working scans and kept only the hopeless
+ones. `progress` is nullable and the null means "could not count", which is
+the same rule as `_prefetch_videos` keeping an error string rather than
+dropping it: *we could not look* and *there was nothing there* never
+collapse into each other.
+
+**`db.connect` attaches the shared database without applying the schema to
+it.** The claim uses `db.session` instead, because on a box whose shared
+cache predates this table - which is every box - the first claim would have
+failed silently and resuming would simply never have happened. 6-8ms,
+idempotent, once per scan.
+
+### What is still open here
+
+- **Whether a *confirmation* survives interruption is not yet shown.** Both
+  arms above found nothing to find: this account's current 14-day window has
+  no live broadcasts left in it, and the one confirmation its real database
+  holds is on a match whose VOD has since expired. So the arms agree on
+  coverage - all 92 matches, equal rejections to within 0.4% - and say
+  nothing about finds, because there were none to lose. An account with a
+  live find in its window is what settles it.
+- **Resuming needs the page left open.** `/healthz` deliberately answers
+  without touching the queue, so a health probe does not resume anything,
+  and a stopped Machine is not woken by one anyway. The browser's poll is
+  what wakes the box and triggers recovery, which is why the countdown now
+  says to leave the page open. A scan whose tab is closed is forgotten after
+  `RESUME_FRESH_S`, which is the intended behaviour - nobody is waiting for
+  it - but it does mean this is not an unattended scanner.
+- **A deploy mid-scan now resumes the scan.** Mostly what you want, and
+  worth knowing when it is not: restarting the app to stop a runaway scan no
+  longer stops it.

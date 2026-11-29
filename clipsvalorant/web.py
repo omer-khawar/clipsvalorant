@@ -822,6 +822,9 @@ class Job:
     client: str = ""
     options: dict[str, Any] = field(default_factory=dict)
     queued_at: float = 0.0
+    # How many times this scan has already been picked up after its process
+    # went away. Carried so the ceiling survives the restart it is counting.
+    resumes: int = 0
     error: str = ""
     lines: list[str] = field(default_factory=list)
     # Said out loud, under the progress bar. The log is for afterwards; this
@@ -1278,6 +1281,185 @@ KEEP_DONE_S = 20 * 60
 # a quieter account finishes sooner and nobody minds.
 TYPICAL_SCAN_S = 800
 
+# How long an interrupted scan stays worth picking up. Comfortably longer
+# than one of this host's windows plus the restart - the Machine stops at 300
+# seconds and is back in about seven - so a scan cut off by the timer is
+# always inside it. Short enough that somebody opening the page tomorrow does
+# not have yesterday's scan start under them.
+RESUME_FRESH_S = 15 * 60
+
+# How many times one scan may be picked up. A window that finished nothing is
+# refused on its own account below; this is the ceiling for the other shape,
+# where every window makes a little progress and the scan still never ends.
+# Twelve windows is an hour of scanning, which is far more than the longest
+# measured scan and still a number rather than "forever".
+MAX_RESUMES = 12
+
+
+def _flight_progress(cfg: Config, riot_id: str) -> int | None:
+    """Matches ingested plus matches resolved, or None if it cannot be read.
+
+    One number whose only job is to go up. Both halves are counted because a
+    window can be spent entirely on either: ingest writes matches without
+    resolving any, and a resumed scan resolves matches without ingesting any.
+    A window that moves neither accomplished nothing.
+
+    None rather than zero when the count cannot be taken, and the difference
+    decides whether a scan is picked up. A process killed mid-write leaves a
+    journal to replay, a read-only connection is not allowed to replay one
+    and answers `disk I/O error`, and that is precisely the moment this gets
+    asked. Reading it as zero would mean an interrupted scan that had got
+    through half its matches looked exactly like one that had got nowhere,
+    and the guard against reviving hopeless scans would throw away the
+    working ones instead. An account with no database yet is a real zero.
+    """
+    path = config_for(cfg, riot_id).db_path
+    if not path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        return (
+            conn.execute("SELECT COUNT(*) FROM match").fetchone()[0]
+            + conn.execute(
+                "SELECT COUNT(*) FROM match WHERE last_resolved_at IS NOT NULL"
+            ).fetchone()[0]
+        )
+    except sqlite3.Error:
+        log.debug("could not count this account's progress", exc_info=True)
+        return None
+    finally:
+        conn.close()
+
+
+def _flight_claim(cfg: Config, job: Job) -> None:
+    """Write down that this scan is running, so its death leaves a trace.
+
+    Everything else about the queue is in memory and should be. This one row
+    is on disk because on the deployed Machine an interrupted scan is not an
+    accident: Fly Proxy stops the process 300 seconds after it starts,
+    whatever it is in the middle of, so a scan of an account nobody has
+    looked at before is interrupted every single time.
+
+    Nothing updates the row while the scan runs. It is a dead man's switch -
+    written at the start, deleted at the end - so a row that is still there
+    is a scan whose process did not reach the end.
+
+    That this works at all rests on the worker threads being daemons, and it
+    was measured rather than assumed, because the whole mechanism turns on
+    it: a daemon thread's `finally` does not run at interpreter shutdown,
+    CPython freezes the thread instead of unwinding it. A non-daemon worker
+    would tidy the row away on the way out of a graceful stop - and Fly's
+    stop is graceful, `exit_code=0 requested_stop=true` - so resuming would
+    quietly stop happening on exactly the host it exists for.
+    """
+    # Counted before the write session opens, not inside it. For the
+    # configured account these are the same file, and a read-only connection
+    # opened inside a session that is about to write to it is a needless
+    # thing to have to reason about.
+    progress = _flight_progress(cfg, job.riot_id)
+    try:
+        # `session` rather than `connect`, because this is the first thing a
+        # scan does and the table has to exist by the time it runs. `connect`
+        # attaches the shared database without applying the schema to it, so
+        # on a box whose shared cache predates this table the claim would
+        # fail silently and resuming would simply never happen. Idempotent,
+        # and measured at 6-8ms against a scan of several minutes.
+        with db.session(cfg.db_path) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO shared.scan_in_flight "
+                "(ticket, riot_id, client, options, started_at, "
+                " started_epoch, resumes, progress) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (job.id, job.riot_id, job.client, json.dumps(job.options),
+                 db.utcnow(), int(time.time()), job.resumes, progress),
+            )
+    except Exception:
+        # Resuming is a convenience; the scan is the product. A machine that
+        # cannot write this row still scans, and still offers the browser's
+        # own "pick up where it left off".
+        log.debug("could not record the scan in flight", exc_info=True)
+
+
+def _flight_release(cfg: Config, job: Job) -> None:
+    """Forget a scan that reached an end of its own, however it ended."""
+    try:
+        conn = db.connect(cfg.db_path)
+    except Exception:  # pragma: no cover
+        return
+    try:
+        with conn:
+            conn.execute("DELETE FROM shared.scan_in_flight WHERE ticket = ?",
+                         (job.id,))
+    except Exception:
+        log.debug("could not clear the scan in flight", exc_info=True)
+    finally:
+        conn.close()
+
+
+def _flight_pending(cfg: Config) -> list[dict[str, Any]]:
+    """Scans left behind by a process that went away, newest first.
+
+    Returns what it takes to ask each question again. Deciding whether to is
+    `Queue._recover`'s job, because the two reasons not to - too old, and too
+    many goes already - are policy rather than storage.
+    """
+    try:
+        conn = db.connect(cfg.db_path)
+    except Exception:  # pragma: no cover
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT ticket, riot_id, client, options, started_epoch, "
+            "       resumes, progress "
+            "FROM shared.scan_in_flight ORDER BY started_epoch DESC"
+        ).fetchall()
+    except Exception:
+        # No table means no machine-wide memory of scans, which is how every
+        # installation before this one behaved.
+        log.debug("could not read the scans in flight", exc_info=True)
+        return []
+    finally:
+        conn.close()
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            options = json.loads(row["options"])
+        except (TypeError, ValueError):
+            options = {}
+        if not isinstance(options, dict):
+            options = {}
+        out.append({
+            "ticket": row["ticket"], "riot_id": row["riot_id"],
+            "client": row["client"] or "", "options": options,
+            "started_epoch": row["started_epoch"] or 0,
+            "resumes": row["resumes"] or 0,
+            # Not `or 0`: a null here means the count could not be taken,
+            # and collapsing it to zero is the reading that discards a
+            # working scan. See `_flight_progress`.
+            "progress": row["progress"],
+        })
+    return out
+
+
+def _flight_forget(cfg: Config, ticket: str) -> None:
+    """Drop a left-behind scan that is not going to be picked up."""
+    try:
+        conn = db.connect(cfg.db_path)
+    except Exception:  # pragma: no cover
+        return
+    try:
+        with conn:
+            conn.execute("DELETE FROM shared.scan_in_flight WHERE ticket = ?",
+                         (ticket,))
+    except Exception:
+        log.debug("could not forget the scan in flight", exc_info=True)
+    finally:
+        conn.close()
+
 
 class Queue:
     """Scans waiting their turn, and the worker thread that runs them.
@@ -1289,9 +1471,17 @@ class Queue:
     had taken turns. A queue is the honest version of what the rate limit
     already forces.
 
-    Everything here is in memory, deliberately. A queue that outlived a
-    restart would hand people back a position in a line whose running scan
-    died with the process, which is worse than being told to ask again.
+    The line is in memory, deliberately, and the scan that is running is
+    not. That split is the whole of it. Restoring a queue would hand people
+    back a position in a line whose running scan died with the process,
+    which is worse than being told to ask again - but the running scan
+    itself is a different matter on a host that stops the process every 300
+    seconds whatever it is doing. There, being interrupted is not an
+    accident to recover from, it is how every scan of a new account goes, so
+    that one scan is written down (`_flight_claim`) and picked back up on
+    the next boot under the same ticket. Measured: three hard kills 90
+    seconds apart resolved all 92 matches of a 14-day window, with 93 starts
+    recorded against them - one repeated match in total.
     """
 
     def __init__(
@@ -1313,6 +1503,86 @@ class Queue:
         ]
         for thread in self._threads:
             thread.start()
+        # The Machine boots because a request arrived, and that request is
+        # what builds this queue, so recovery belongs here rather than on a
+        # timer: by the time the browser's next poll is answered, the scan it
+        # was watching is already running again under the same ticket.
+        self._recover()
+
+    def _recover(self) -> None:
+        """Put back any scan whose process went away mid-run.
+
+        Two reasons to refuse, and they are different failures. A scan nobody
+        has seen for `RESUME_FRESH_S` was not interrupted, it was abandoned -
+        a browser closed, a box left off overnight - and starting it under
+        whoever opens the page next would be a surprise. A scan whose last
+        window finished nothing is worse than abandoned: it is a scan that
+        cannot get anywhere, and reviving it spends a whole window proving
+        that again. `progress` is what tells those apart, and it is why the
+        row carries a number rather than just a timestamp.
+        """
+        now = int(time.time())
+        for left in _flight_pending(self.cfg):
+            age = now - (left["started_epoch"] or 0)
+            if age > RESUME_FRESH_S:
+                log.info("not picking up the scan for %s: last seen %ds ago",
+                         left["riot_id"], age)
+                _flight_forget(self.cfg, left["ticket"])
+                continue
+            if left["resumes"] >= MAX_RESUMES:
+                log.warning(
+                    "not picking up the scan for %s again: %d goes already",
+                    left["riot_id"], left["resumes"])
+                _flight_forget(self.cfg, left["ticket"])
+                continue
+            got = _flight_progress(self.cfg, left["riot_id"])
+            knew = left["progress"]
+            # Only when both numbers exist. Either being None means nobody
+            # counted, not that nothing happened, and a scan is picked up on
+            # an unanswered question rather than refused on one - MAX_RESUMES
+            # is the ceiling that does not need an answer.
+            if (left["resumes"] and got is not None and knew is not None
+                    and got <= knew):
+                log.warning(
+                    "not picking up the scan for %s: its last window "
+                    "finished nothing (%d then, %d now)",
+                    left["riot_id"], knew, got)
+                _flight_forget(self.cfg, left["ticket"])
+                continue
+            self.restore(left)
+
+    def restore(self, left: dict[str, Any]) -> Job:
+        """Queue an interrupted scan again, under the ticket it already had.
+
+        The ticket is the point. The browser is polling it every second, so
+        keeping it means the page the scan vanished from simply carries on
+        showing progress, with no banner and nothing to click. A new ticket
+        would be a new scan as far as that page is concerned.
+
+        It goes to the front of the line because it was already at the front:
+        it was the one running. Everything it got through is committed, so
+        what is left is a shorter scan than anyone waiting behind it.
+        """
+        job = Job(
+            id=left["ticket"],
+            riot_id=left["riot_id"],
+            key="",
+            state="queued",
+            client=left["client"],
+            options=dict(left["options"]),
+            queued_at=time.time(),
+            resumes=int(left["resumes"]) + 1,
+        )
+        job.note(
+            f"Picked up where the last run stopped - this host stops the app "
+            f"on a timer. Every match already checked is skipped."
+        )
+        with self._cv:
+            self._waiting.appendleft(job)
+            self._cv.notify()
+        log.info("picked the scan for %s back up as %s (go %d)",
+                 job.riot_id, job.id, job.resumes)
+        return job
 
     # -- asking
 
@@ -1453,6 +1723,9 @@ class Queue:
                 job.state = "running"
                 job.started = time.time()
                 self._running[job.id] = job
+            # Outside the lock: this touches a database, and the HTTP threads
+            # are waiting on that lock to answer a poll.
+            _flight_claim(self.cfg, job)
             try:
                 self.runner(self.cfg, job, **job.options)
             except Exception as exc:  # the worker is the last line of defence
@@ -1466,6 +1739,11 @@ class Queue:
                     job.state = "done"
                 if not job.finished:
                     job.finished = time.time()
+                # It got to an end of its own - finished, failed or stopped
+                # on purpose - so there is nothing left to pick up. A process
+                # that goes away never reaches this line, which is the whole
+                # mechanism.
+                _flight_release(self.cfg, job)
                 with self._cv:
                     self._running.pop(job.id, None)
                     self._finished[job.id] = job
@@ -3322,7 +3600,15 @@ function poll(){
   api("/api/job?ticket=" + encodeURIComponent(S.ticket)).then(function(j){
     /* Unknown covers a ticket from before a restart and one that has aged
        out. Either way the page belongs back in a state you can use - but
-       which of the two it was decides whether there is anything to offer. */
+       which of the two it was decides whether there is anything to offer.
+
+       This is the fallback now rather than the mechanism. The server picks
+       an interrupted scan back up itself, under the same ticket, before it
+       answers this poll - so reaching here means it decided not to: too
+       long ago, too many goes already, or a last window that finished
+       nothing. Offering anyway is right, because a person asking for it
+       again is a better reason than any of those, but it is a person's
+       choice rather than the normal path. */
     if (!j || j.state === "idle" || j.state === "unknown") {
       var rec = readScan();
       unwatch(); hideGate(); dropTicket();
@@ -3358,8 +3644,9 @@ function poll(){
       /* Said while the scan is still alive, so that a refresh is a choice
          rather than a surprise. */
       if (limited(j) && j.host_stops_in <= WARN_AT_S) {
-        banner("This host stops the app in " + j.host_stops_in + "s. Whatever "
-               + "has finished by then is saved, and you will be offered the rest.",
+        banner("This host stops the app in " + j.host_stops_in + "s. Every "
+               + "match checked by then is saved, and the scan picks itself "
+               + "up when the app comes back - leave this page open.",
                false);
       } else {
         clearBanner();
