@@ -966,13 +966,54 @@ idempotent, once per scan.
 
 ### What is still open here
 
-- **Whether a *confirmation* survives interruption is not yet shown.** Both
-  arms above found nothing to find: this account's current 14-day window has
-  no live broadcasts left in it, and the one confirmation its real database
-  holds is on a match whose VOD has since expired. So the arms agree on
-  coverage - all 92 matches, equal rejections to within 0.4% - and say
-  nothing about finds, because there were none to lose. An account with a
-  live find in its window is what settles it.
+- **An interrupted scan loses a find, reproducibly, and nothing yet
+  explains it.** The `aliii#2008` arms above had nothing to lose - that
+  window has no live broadcast left in it - so this was re-run on
+  `d3mur#ari`, which does. Five runs, alternating, same day, same machine:
+
+      clean  20:20   1 confirmed, 1 likely   kazuhira323, pard0nval
+      killed 20:26   1 confirmed, 0 likely   kazuhira323
+      killed 20:33   1 confirmed, 0 likely   kazuhira323
+      killed 20:41   1 confirmed, 0 likely   kazuhira323
+      clean  20:43   1 confirmed, 1 likely   kazuhira323, pard0nval
+
+  All five resolved 57 of 57 matches. The two clean runs find `pard0nval`;
+  the three killed runs do not. The clean run after the killed ones rules
+  out anything drifting with the clock.
+
+  What is known about the loss. Both arms generate the *same eight*
+  candidate rows for that channel on the same match; in the killed arm all
+  eight carry `vod_covers: false, vod_overlap_s: 0`, in the clean arm one
+  carries VOD 2930518337 covering the whole 2815s. That VOD is in the killed
+  arm's own cache - it came in with the seed - and `shared.twitch_vod` is
+  written but never read back as a listing, so knowing it changes nothing.
+  No no-archive note was written for the channel in either arm.
+
+  Three explanations have been measured and refused:
+
+  - *Ranking churn under the prefix cap.* `pard0N` returns 18 prefix
+    candidates for the 6 slots `MAX_PREFIX_CANDIDATES` allows, so this
+    looked likely. Sampled twelve times over two minutes: `pard0nval` sat at
+    prefix rank 4 in 12 of 12, with an identical top six every time.
+  - *The killed arm doing more Twitch work and tripping a limit.* Against
+    the same seed, with both arms finished, they are the same: the clean arm
+    added 1,103 no-archive notes, 786 VOD rows and 1,976 channels, the
+    killed arm 1,105, 856 and 1,989. (An earlier reading of this said the
+    killed arm did twelve times the work. That was an artefact of comparing
+    a finished arm against one still running, because the harness wipes and
+    reuses the control directory.)
+  - *The warm path persisting less than the synchronous one.* It does not;
+    `Lookups.write_down` writes the note and the VOD rows exactly as
+    `_prefetch_videos` does.
+
+  What is left is whether that one listing was never asked for or asked and
+  refused, and the child logs that would have said were empty - stdout
+  redirected to a file is block-buffered, so a killed window loses it. The
+  `listings_failed` counter added alongside this now logs each failure at
+  warning, through a handler that flushes per record, which is what settles
+  it. **Until it is settled, the honest statement is that resuming recovers
+  every match and may still cost a find, and that is a worse trade than the
+  wall clock suggests.**
 - **Resuming needs the page left open.** `/healthz` deliberately answers
   without touching the queue, so a health probe does not resume anything,
   and a stopped Machine is not woken by one anyway. The browser's poll is
