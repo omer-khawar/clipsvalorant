@@ -1340,8 +1340,17 @@ def _flight_claim(cfg: Config, job: Job) -> None:
     Everything else about the queue is in memory and should be. This one row
     is on disk because on the deployed Machine an interrupted scan is not an
     accident: Fly Proxy stops the process 300 seconds after it starts,
-    whatever it is in the middle of, so a scan of an account nobody has
-    looked at before is interrupted every single time.
+    whatever it is in the middle of, and that clock starts at the boot rather
+    than at the scan, so what a scan actually gets is 300 seconds less
+    however long the page sat there before somebody pressed go.
+
+    Whether a given scan needs this is arithmetic, and on the box it lands
+    right on the line: 61 matches took 179.3s there, which is 2.94s a match
+    and about 294s for a hundred. So a hundred fresh matches is borderline by
+    itself and over the line as soon as anyone takes a few seconds to type
+    the name - while the same scan on a laptop finished 92 matches in 244.2s
+    and would not have been interrupted at all. The point is not that every
+    scan is cut off. It is that a scan no longer has to fit.
 
     Nothing updates the row while the scan runs. It is a dead man's switch -
     written at the start, deleted at the end - so a row that is still there

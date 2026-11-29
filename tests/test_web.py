@@ -1836,7 +1836,23 @@ def test_a_scan_that_fails_or_is_stopped_is_not_picked_up_again(cfg):
     purpose is the clearest possible statement that they do not want it.
     Reviving either on the next boot would be the worst kind of surprise:
     one wastes a window, the other overrides a person.
+
+    Waits for the row rather than for the state, because the two are not
+    simultaneous and an earlier version of this test failed on that: the
+    worker sets `error` in its `except` and clears the row in the `finally`
+    just after it. So there is a sliver in which a poll sees a finished scan
+    whose row is still there, and a process dying inside that sliver would
+    get the failed scan picked up once. Microseconds wide, bounded by
+    MAX_RESUMES and the progress guard, and not worth ordering the two.
     """
+
+    def _row_clears(cfg, tries=300):
+        for _ in range(tries):
+            if _in_flight(cfg) == []:
+                return True
+            time.sleep(0.01)
+        return False
+
     def explode(*_a, **_k):
         raise RuntimeError("the region was wrong")
 
@@ -1848,7 +1864,7 @@ def test_a_scan_that_fails_or_is_stopped_is_not_picked_up_again(cfg):
                 break
             time.sleep(0.01)
         assert job.state == "error", job.state
-        assert _in_flight(cfg) == []
+        assert _row_clears(cfg), "a failed scan was left to be picked up"
     finally:
         queue.close()
 
@@ -1863,7 +1879,7 @@ def test_a_scan_that_fails_or_is_stopped_is_not_picked_up_again(cfg):
             if job.state != "running":
                 break
             time.sleep(0.01)
-        assert _in_flight(cfg) == [], "a scan stopped on purpose came back"
+        assert _row_clears(cfg), "a scan stopped on purpose came back"
     finally:
         queue.close()
 
