@@ -625,6 +625,9 @@ class _NoReport:
     # Falsy, so the "we changed our mind about stored verdicts" note stays
     # out of a run that restated nothing.
     restated = None
+    # Likewise zero, so the "could not check these channels" warning stays
+    # out of a run where every listing was answered.
+    listings_failed: int = 0
 
     def summary(self) -> str:
         return "nothing"
@@ -1504,6 +1507,23 @@ class _Held:
         self.let_go.wait(10)
 
 
+def _row_clears(cfg, tries=400):
+    """Wait for the in-flight row to go, rather than for the job's state.
+
+    The two are not simultaneous and tests that assumed they were failed
+    intermittently: the worker reaches a terminal state - in its `except`
+    for a failure, or at the top of its `finally` for a success - and clears
+    the row a moment later. So a test that breaks out of its wait on the
+    state can read the row before it goes. Returning False on timeout keeps
+    this a real assertion: a release that never happens still fails.
+    """
+    for _ in range(tries):
+        if _in_flight(cfg) == []:
+            return True
+        time.sleep(0.01)
+    return False
+
+
 def _in_flight(cfg):
     """What the machine has written down about scans that were running."""
     with db.session(cfg.db_path) as conn:
@@ -1528,7 +1548,7 @@ def test_a_scan_that_reaches_an_end_leaves_nothing_to_pick_up(cfg):
                 break
             time.sleep(0.01)
         assert job.state == "done", job.state
-        assert _in_flight(cfg) == []
+        assert _row_clears(cfg), "a finished scan was left to be picked up"
     finally:
         queue.close()
 
@@ -1845,13 +1865,6 @@ def test_a_scan_that_fails_or_is_stopped_is_not_picked_up_again(cfg):
     get the failed scan picked up once. Microseconds wide, bounded by
     MAX_RESUMES and the progress guard, and not worth ordering the two.
     """
-
-    def _row_clears(cfg, tries=300):
-        for _ in range(tries):
-            if _in_flight(cfg) == []:
-                return True
-            time.sleep(0.01)
-        return False
 
     def explode(*_a, **_k):
         raise RuntimeError("the region was wrong")

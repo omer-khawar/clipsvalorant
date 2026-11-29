@@ -517,6 +517,16 @@ class ResolveReport:
     # channel had no archive by the time the match ended. Asking is the
     # most-made request in the program, so these two are worth seeing apart.
     listings_read: int = 0
+    # Of `listings_read`, how many came back as an error instead of a list.
+    # Counted because it was not, and a scan where thirty listings failed
+    # read exactly like a scan where thirty channels had no archive. The
+    # consequence is a silent false negative: a candidate whose listing
+    # failed has no broadcast, so it cannot be confirmed or even called
+    # likely, and it is ruled out alongside the people who simply were not
+    # streaming. Measured once, on an interrupted scan of `d3mur#ari`: one
+    # failed listing for `pard0nval`, whose VOD covered the whole match, and
+    # a `likely` that the same scan found when nothing failed.
+    listings_failed: int = 0
     listings_known: int = 0
     # Listings this scan already had in hand because an earlier match in the
     # same scan needed the same channel. Counted apart from `listings_known`,
@@ -574,6 +584,8 @@ class ResolveReport:
             f"{self.bios_read} bio(s) read, "
             + (f"{self.bios_cached} already on disk, " if self.bios_cached else "")
             + (f"{self.listings_read} broadcast listing(s), " if self.listings_read else "")
+            + (f"{self.listings_failed} listing(s) we could not fetch, "
+               if self.listings_failed else "")
             + (f"{self.listings_known} channel(s) known to have none, "
                if self.listings_known else "")
             + (f"{self.listings_reused} listing(s) already in hand, "
@@ -1113,6 +1125,9 @@ def _prefetch_videos(
                 out[cid] = job.result()
             except Exception as exc:
                 out[cid] = str(exc)
+                report.listings_failed += 1
+                log.warning("could not list broadcasts for channel %s: %s",
+                            cid, exc)
     report.listings_read += len(ask)
     if conn is not None:
         for cid in ask:
@@ -1298,6 +1313,10 @@ class Lookups:
                         got[cid] = job.result()
                     except Exception as exc:
                         got[cid] = str(exc)
+                        self.report.listings_failed += 1
+                        log.warning(
+                            "could not list broadcasts for channel %s: %s",
+                            cid, exc)
             with self._lock:
                 for cid, vods in got.items():
                     if cid not in self._listings:

@@ -1221,6 +1221,21 @@ def run_search(
         # scans of the same account looks exactly like the page losing it.
         if found.restated:
             job.note(found.restated.summary())
+        # A listing that could not be fetched is a silent false negative, so
+        # it is said out loud rather than left in the summary line. A
+        # candidate with no broadcast cannot be confirmed or even called
+        # likely: it is ruled out next to the people who were not streaming,
+        # and nothing on the page distinguishes the two. Measured once, on an
+        # interrupted scan of `d3mur#ari`: one failed listing, for a channel
+        # whose VOD covered the whole match, and with it the `likely` that
+        # the same scan found when nothing failed.
+        if found.listings_failed:
+            job.note(
+                f"{found.listings_failed} channel(s) could not be checked for "
+                "broadcasts - Twitch did not answer. Anyone streaming on those "
+                "is missing from this page rather than ruled out, so this is "
+                "worth running again."
+            )
         job.say(found.summary())
         for err in found.errors[:5]:
             job.say(f"! {err}")

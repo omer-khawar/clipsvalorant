@@ -1080,3 +1080,54 @@ def test_a_cancelled_warm_does_not_escape_as_an_exception():
     resolve_mod._warm_vods(_Lookups({}), watcher, {"raw_json": "{}"},
                            "TestMe", "0001", cancelled)
     assert watcher.frames.asked == []
+
+
+def test_a_listing_that_could_not_be_fetched_is_counted(monkeypatch):
+    """A failed listing is a silent false negative, so it has to be visible.
+
+    `listings_read` counts attempts, so before this a scan where thirty
+    listings failed read exactly like a scan where thirty channels had no
+    archive. The difference matters more than most: a candidate whose
+    listing failed has no broadcast, so it cannot be confirmed or even
+    called likely, and it is ruled out beside the people who simply were not
+    streaming. Measured once, on an interrupted scan of `d3mur#ari`: one
+    failed listing, for a channel whose VOD covered the whole match, and
+    with it the `likely` the same scan found when nothing failed.
+    """
+    from clipsvalorant import resolve as resolve_mod
+
+    class Flaky:
+        def videos(self, channel_id, *, limit=100):
+            if channel_id == "bad":
+                raise RuntimeError("502 from Twitch")
+            return []
+
+    report = resolve_mod.ResolveReport()
+    got = resolve_mod._prefetch_videos(Flaky(), {"good", "bad"}, report)
+
+    assert report.listings_failed == 1
+    assert report.listings_read == 2, "attempts are still counted as attempts"
+    assert isinstance(got["bad"], str), "the reason must be kept, not dropped"
+    assert got["good"] == []
+    assert "could not fetch" in report.summary()
+
+
+def test_a_listing_that_was_simply_empty_is_not_counted_as_a_failure():
+    """The whole point is telling the two apart.
+
+    "We could not look" and "there was nothing there" are the two answers
+    this program most needs to distinguish, and a counter that fires on both
+    would make the warning meaningless - 92% of these answers are a genuine
+    "no archive".
+    """
+    from clipsvalorant import resolve as resolve_mod
+
+    class Empty:
+        def videos(self, channel_id, *, limit=100):
+            return []
+
+    report = resolve_mod.ResolveReport()
+    resolve_mod._prefetch_videos(Empty(), {"a", "b", "c"}, report)
+
+    assert report.listings_failed == 0
+    assert "could not fetch" not in report.summary()
