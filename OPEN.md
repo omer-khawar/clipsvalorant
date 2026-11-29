@@ -887,6 +887,22 @@ six was buying may have been a single broadcast.
 
 ## 10. The host's timer is survivable, and the scan no longer dies with it
 
+> **Fly is no longer a host for this account, as of 2026-11-28.** The trial
+> has ended, so `flyctl status`, `flyctl apps list` and any deploy answer
+> "trial has ended, please add a credit card"; `flyctl releases` still reads
+> and says the last one was v10 on 2026-11-23, and `clipsvalorant.fly.dev`
+> does not answer at all. **The deployed copy is the Oracle box, which is
+> what the deploy instructions in CLAUDE.md already describe.** None of the
+> measurements below are withdrawn - they are why the resume work exists,
+> and they still describe what `shared-cpu-1x` does - but nothing here can
+> be re-measured without a card, which is a bill and not a config change.
+>
+> The work this section describes is not Fly-specific and keeps its value:
+> what it survives is *the process going away mid-scan*, which on Oracle is
+> a deploy, a restart, an OOM kill or a reboot. Oracle has no five-minute
+> timer, so `CLIPS_UPTIME_LIMIT_S` is unset there and the countdown banner
+> simply does not appear.
+
 **What was asked for:** the five-minute stop is not going away - a card does
 not remove it (section 8) and turning autostop off is a bill - so the scan
 has to live through it instead of fitting inside it.
