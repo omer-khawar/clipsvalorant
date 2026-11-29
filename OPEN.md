@@ -966,10 +966,12 @@ idempotent, once per scan.
 
 ### What is still open here
 
-- **An interrupted scan loses a find, reproducibly, and nothing yet
-  explains it.** The `aliii#2008` arms above had nothing to lose - that
-  window has no live broadcast left in it - so this was re-run on
-  `d3mur#ari`, which does. Five runs, alternating, same day, same machine:
+- **An interrupted scan does not lose a find. The find is a coin flip, and
+  the coin is Twitch's search ordering.** This was written down the other
+  way round first, so the refutation is kept with it. The `aliii#2008` arms
+  above had nothing to lose - that window has no live broadcast left in it -
+  so it was re-run on `d3mur#ari`, which does. Five runs, alternating, same
+  day, same machine:
 
       clean  20:20   1 confirmed, 1 likely   kazuhira323, pard0nval
       killed 20:26   1 confirmed, 0 likely   kazuhira323
@@ -977,24 +979,27 @@ idempotent, once per scan.
       killed 20:41   1 confirmed, 0 likely   kazuhira323
       clean  20:43   1 confirmed, 1 likely   kazuhira323, pard0nval
 
-  All five resolved 57 of 57 matches. The two clean runs find `pard0nval`;
-  the three killed runs do not. The clean run after the killed ones rules
-  out anything drifting with the clock.
+  All five resolved 57 of 57 matches, and the clean/killed split looked
+  conclusive. It is not: a sixth run, *killed* and logging durably, found
+  `kazuhira323` confirmed and `pard0nval` not, and asked for `pard0nval`'s
+  broadcast listing exactly **zero times** out of 1,299 `/helix/videos`
+  requests, with no failed listing anywhere in the log. It never asked,
+  because `pard0nval` was never a candidate: the eight rows that run wrote
+  for `pard0N` are `pard0ne`, `pard0nee`, `pard0n_alfa`, `pard0ned`,
+  `pard0nmysoul`, `pard0nche`, `pard0n`, `pard0n_`. The channel that gets
+  the find is not in the list.
 
-  What is known about the loss. Both arms generate the *same eight*
-  candidate rows for that channel on the same match; in the killed arm all
-  eight carry `vod_covers: false, vod_overlap_s: 0`, in the clean arm one
-  carries VOD 2930518337 covering the whole 2815s. That VOD is in the killed
-  arm's own cache - it came in with the seed - and `shared.twitch_vod` is
-  written but never read back as a listing, so knowing it changes nothing.
-  No no-archive note was written for the channel in either arm.
+  `pard0N` has **37 prefix candidates** and `MAX_PREFIX_CANDIDATES` is 6.
+  `pard0nval` sits on the boundary, and Twitch's ordering moves it across:
+  ten identical searches 15s apart gave prefix ranks 1, 6, 7, 7, 7, 7, 7, 6,
+  6, 7 - **listed in 4 of 10, mean rank 6.1 against a cap of 6**. Two clean
+  runs finding it and three killed runs not finding it is what a 40% coin
+  flip looks like over five tries. Section 11 is what to do about that; the
+  resume work is not implicated.
 
-  Three explanations have been measured and refused:
+  Two other explanations were measured and refused on the way, kept because
+  each looked right:
 
-  - *Ranking churn under the prefix cap.* `pard0N` returns 18 prefix
-    candidates for the 6 slots `MAX_PREFIX_CANDIDATES` allows, so this
-    looked likely. Sampled twelve times over two minutes: `pard0nval` sat at
-    prefix rank 4 in 12 of 12, with an identical top six every time.
   - *The killed arm doing more Twitch work and tripping a limit.* Against
     the same seed, with both arms finished, they are the same: the clean arm
     added 1,103 no-archive notes, 786 VOD rows and 1,976 channels, the
@@ -1006,14 +1011,13 @@ idempotent, once per scan.
     `Lookups.write_down` writes the note and the VOD rows exactly as
     `_prefetch_videos` does.
 
-  What is left is whether that one listing was never asked for or asked and
-  refused, and the child logs that would have said were empty - stdout
-  redirected to a file is block-buffered, so a killed window loses it. The
-  `listings_failed` counter added alongside this now logs each failure at
-  warning, through a handler that flushes per record, which is what settles
-  it. **Until it is settled, the honest statement is that resuming recovers
-  every match and may still cost a find, and that is a worse trade than the
-  wall clock suggests.**
+  And one measurement that was correct and still misled, which is the
+  lesson worth keeping: ranking churn was *sampled twelve times over two
+  minutes* and gave rank 4 in 12 of 12 with an identical top six, so it was
+  written off. Two minutes is the wrong timescale. The thing that separates
+  two arms of an experiment is the gap *between* the runs, and that is where
+  this order moves. **Sample a suspected nuisance variable over the interval
+  that separates the arms, not over the interval that is convenient.**
 - **Resuming needs the page left open.** `/healthz` deliberately answers
   without touching the queue, so a health probe does not resume anything,
   and a stopped Machine is not woken by one anyway. The browser's poll is
@@ -1024,3 +1028,68 @@ idempotent, once per scan.
 - **A deploy mid-scan now resumes the scan.** Mostly what you want, and
   worth knowing when it is not: restarting the app to stop a runaway scan no
   longer stops it.
+
+## 11. The prefix cap is a lottery, and the ticket is already in the response
+
+Chasing the find above turned up something worth more than the find. Layer 1
+searches Twitch for a player's name and keeps the near-misses as candidates,
+capped at `MAX_PREFIX_CANDIDATES = 6`, in the order Twitch returned them. The
+comment in `resolve_match` states the assumption out loud - "Twitch returns
+search results by relevance, so the first few near-misses are the plausible
+ones" - and measured against the finds this project has actually made, it is
+false.
+
+Seven of the thirty-one confirmed-or-likely encounters on disk (19 databases,
+16,986 encounters) were reached through a prefix path. Asked today where each
+sits among its own name's prefix candidates:
+
+    riot name           channel                 cands  rank   in cap
+    CocaPup             cocapuppy                   4     1   yes
+    Marved              marved6                    39    15   NO
+    GeneralSteak        generalsteakt               8     2   yes
+    pard0N              pard0nval                  37     7   NO
+    HENKYY              henkyyyval                 38     5   yes
+    reduxx              reduxxval                  34     7   NO
+    NonChalantHooper    nonchalanthooper_val       10     2   yes
+
+**Four of seven are inside the cap; three are outside it.** Those three were
+found because the order happened to differ on the day, which for `pard0nval`
+is a 40% chance and for `marved6` - rank 15 of 39, a *confirmed* find on a
+pro account - is worse. In the terms that matter: three of the thirty-one
+finds this project has ever made are sitting behind a gate that is shut right
+now.
+
+The fix costs nothing, because the discriminator is already in the response
+we pay for. `/helix/search/channels` returns `game_name` on every hit. Of
+`pard0N`'s 37 prefix candidates exactly two say VALORANT, and one of them is
+`pard0nval`. Sorting prefix candidates so that the VALORANT hits come first,
+*then* applying the same cap of 6, puts all seven finds inside it:
+
+    inside the cap: 4 of 7 now, 7 of 7 reordered
+
+Same cap, same number of listings, same number of requests - only a better
+choice of which six. Four of the seven channels end in `val`, which is the
+same signal by another route, but `game_name` catches `marved6` and
+`generalsteakt` as well and needs no guesswork about suffixes.
+
+Three things to get right when this is built:
+
+- **Promote, never filter.** `game_name` is empty on 27 of `pard0N`'s 39
+  hits. Dropping the candidates that do not say VALORANT would be
+  `looks_like_valorant` again - gating evidence on a signal that is silent
+  for most real cases. Reorder; keep Twitch's order among the rest.
+- **Both copies, or neither.** The cap is written twice, in
+  `channels_worth_listing` and inline in `resolve_match`, and
+  `channels_worth_listing`'s own docstring says why a drifting copy is
+  invisible: the prefetcher would warm the wrong listings and the scan would
+  just be mysteriously slower.
+- **It cannot lower the bar, but it can cost frames.** Listing a channel only
+  lets it be *checked*; confirmation still needs `CERTAIN_NAMES = 4` names
+  off frames, so reordering cannot manufacture a verdict. What it can do is
+  swap six candidates with no broadcast for six with one, and a broadcast is
+  frames. That is the thing to measure against an empty cache, per *A warm
+  frame cache hides the cost of moving a frame*.
+
+Not attempted. The measurements above are all from `scratchpad` scripts
+(`rank_the_finds.py`, `coin_flip.py`, `hit_fields.py`) and no code in the
+repository has changed.
