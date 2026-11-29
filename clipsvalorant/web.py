@@ -1523,33 +1523,49 @@ class Queue:
         """
         now = int(time.time())
         for left in _flight_pending(self.cfg):
-            age = now - (left["started_epoch"] or 0)
-            if age > RESUME_FRESH_S:
-                log.info("not picking up the scan for %s: last seen %ds ago",
-                         left["riot_id"], age)
-                _flight_forget(self.cfg, left["ticket"])
-                continue
-            if left["resumes"] >= MAX_RESUMES:
-                log.warning(
-                    "not picking up the scan for %s again: %d goes already",
-                    left["riot_id"], left["resumes"])
-                _flight_forget(self.cfg, left["ticket"])
-                continue
-            got = _flight_progress(self.cfg, left["riot_id"])
-            knew = left["progress"]
-            # Only when both numbers exist. Either being None means nobody
-            # counted, not that nothing happened, and a scan is picked up on
-            # an unanswered question rather than refused on one - MAX_RESUMES
-            # is the ceiling that does not need an answer.
-            if (left["resumes"] and got is not None and knew is not None
-                    and got <= knew):
-                log.warning(
-                    "not picking up the scan for %s: its last window "
-                    "finished nothing (%d then, %d now)",
-                    left["riot_id"], knew, got)
-                _flight_forget(self.cfg, left["ticket"])
-                continue
-            self.restore(left)
+            # Per row, because this runs inside __init__: the queue is built
+            # by the first request that touches it, so anything raising here
+            # is not a scan that fails to resume, it is a server that will
+            # not answer. One unreadable row must cost that row only.
+            try:
+                self._consider(left, now)
+            except Exception:
+                log.exception("could not decide about a scan left in flight")
+
+    def _consider(self, left: dict[str, Any], now: int) -> None:
+        """Pick one left-behind scan up, or forget it. Says which, either way.
+
+        Both refusals are logged rather than silent, because the symptom of
+        getting this wrong is a scan that simply does not come back, and
+        there is nothing else in the output to tell you why.
+        """
+        age = now - (left["started_epoch"] or 0)
+        if age > RESUME_FRESH_S:
+            log.info("not picking up the scan for %s: last seen %ds ago",
+                     left["riot_id"], age)
+            _flight_forget(self.cfg, left["ticket"])
+            return
+        if left["resumes"] >= MAX_RESUMES:
+            log.warning(
+                "not picking up the scan for %s again: %d goes already",
+                left["riot_id"], left["resumes"])
+            _flight_forget(self.cfg, left["ticket"])
+            return
+        got = _flight_progress(self.cfg, left["riot_id"])
+        knew = left["progress"]
+        # Only when both numbers exist. Either being None means nobody
+        # counted, not that nothing happened, and a scan is picked up on an
+        # unanswered question rather than refused on one - MAX_RESUMES is the
+        # ceiling that needs no answer.
+        if (left["resumes"] and got is not None and knew is not None
+                and got <= knew):
+            log.warning(
+                "not picking up the scan for %s: its last window "
+                "finished nothing (%d then, %d now)",
+                left["riot_id"], knew, got)
+            _flight_forget(self.cfg, left["ticket"])
+            return
+        self.restore(left)
 
     def restore(self, left: dict[str, Any]) -> Job:
         """Queue an interrupted scan again, under the ticket it already had.

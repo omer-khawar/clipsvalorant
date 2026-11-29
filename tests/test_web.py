@@ -1866,3 +1866,27 @@ def test_a_scan_that_fails_or_is_stopped_is_not_picked_up_again(cfg):
         assert _in_flight(cfg) == [], "a scan stopped on purpose came back"
     finally:
         queue.close()
+
+
+def test_one_undecidable_row_does_not_take_the_server_down(cfg, monkeypatch):
+    """Recovery runs inside __init__, so raising here is not a failed resume.
+
+    The queue is built lazily by the first request that touches it. Anything
+    escaping recovery would therefore turn a scan that cannot be picked up
+    into a server that cannot answer at all - and on this host that request
+    is the one that just woke the Machine.
+    """
+    job = web.Job(id="odd", riot_id="Someone#NA1", key="", client="c",
+                  options={"days": 7}, resumes=1)
+    web._flight_claim(cfg, job)
+
+    def explode(*_a, **_k):
+        raise ValueError("something nobody anticipated")
+
+    monkeypatch.setattr(web, "_flight_progress", explode)
+    queue = web.Queue(cfg, lambda *a, **k: None)
+    try:
+        assert queue.stats()["workers"] >= 1, "the queue did not come up"
+        assert queue.snapshot("odd")["state"] in {"unknown", "queued", "running"}
+    finally:
+        queue.close()
