@@ -1906,3 +1906,34 @@ def test_one_undecidable_row_does_not_take_the_server_down(cfg, monkeypatch):
         assert queue.snapshot("odd")["state"] in {"unknown", "queued", "running"}
     finally:
         queue.close()
+
+
+def test_a_resumed_scan_asks_the_same_question_it_was_asking(cfg):
+    """A different window would re-ask what the first window answered.
+
+    Matches already on disk are skipped under the options they were scanned
+    with: `resolve_recent` decides what is due from the window it is given.
+    Pick a scan up with a 30-day window when it was running a 7-day one and
+    it is not the rest of that scan, it is a bigger scan that happens to
+    share a ticket - and the bigger part has not been paid for.
+    """
+    held = _Held()
+    asked: list[dict] = []
+
+    def record(cfg_, job, **options):
+        asked.append(options)
+        held(cfg_, job, **options)
+
+    job = web.Job(id="t", riot_id="Someone#NA1", key="", client="c",
+                  options={"days": 7, "mode": "competitive", "fetch": 56,
+                           "watch": True})
+    web._flight_claim(cfg, job)
+
+    queue = web.Queue(cfg, record)
+    try:
+        assert held.started.wait(5), "the scan was not picked up"
+        assert asked == [{"days": 7, "mode": "competitive", "fetch": 56,
+                          "watch": True}]
+    finally:
+        held.let_go.set()
+        queue.close()
