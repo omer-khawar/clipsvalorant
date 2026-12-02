@@ -194,7 +194,10 @@ def main() -> int:
         "lines": job.lines,
         "notes": job.notes,
     }
-    dest = Path(__file__).with_name(f"cold_{job.key or 'scan'}.json")
+    # Beside the database it scanned, not beside this file. `data/` is
+    # gitignored and these name real Riot IDs; written into `tools/` they
+    # would be staged by the next `git add tools`.
+    dest = acct.db_path.parent / f"cold_{job.key or 'scan'}.json"
     dest.write_text(json.dumps(out, indent=2), encoding="utf-8")
 
     print(f"\n=== {riot_id}: {job.state} in {total:.1f}s ===", flush=True)

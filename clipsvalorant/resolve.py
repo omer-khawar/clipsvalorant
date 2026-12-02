@@ -132,6 +132,24 @@ MIN_WATCH_WINDOW_S = 90
 LIVE_CHECK_H = 6
 MAX_PREFIX_CANDIDATES = 6
 
+# Layer 4's clip pool: how far past the final round to keep looking, and how
+# many clips to walk. Both belong to `Lookups.clips` and to nothing else,
+# because the thread warming a match ahead and the match itself have to ask
+# for the same pool - a limit in two places hands back a different answer
+# depending on which thread arrived first. The tail is there because a clip is
+# cut after the thing it shows: a viewer watching the last round publishes it
+# once the round is over.
+CLIP_WINDOW_LIMIT = 500
+CLIP_WINDOW_TAIL_S = 60
+# How many clip pools to keep. Only the next match's is ever bought ahead, so
+# two would do; four is slack for the warmer running while a match is still
+# being judged. It is a cap rather than no cap because the pool is the one
+# answer here that is large rather than numerous - five hundred clips is
+# about 160 KB, which held for a whole scan is 16 MB at a hundred matches and
+# 40 MB at the 250 the page allows, on a box with 952 MB and onnxruntime
+# already in it. Everything else `Lookups` remembers is a handful of rows.
+CLIP_WINDOWS_KEPT = 4
+
 # How long a match will wait for the lookups that were started for it a
 # match ago. Normally zero - they were issued while the previous match's
 # frames were being read, which takes far longer. The cap is here so that
@@ -531,6 +549,14 @@ class ResolveReport:
     name_candidates: int = 0
     clips_seen: int = 0
     clip_channels: int = 0
+    # Layer 4's clip windows: how many were walked, and how many of those a
+    # thread nobody waits on had already walked by the time the match wanted
+    # them. Counted apart because the whole change is worth nothing if the
+    # second number is not the first - a warmer that never lands costs the
+    # same requests a match later and looks identical in the wall clock of a
+    # single run. "Count requests, not items", applied to a head start.
+    clip_windows_read: int = 0
+    clip_windows_prefetched: int = 0
     bios_read: int = 0
     # Bios answered off disk instead. Reported rather than folded into
     # `bios_read`, because the two numbers say different things: one is what
@@ -630,6 +656,9 @@ class ResolveReport:
                if self.listings_known else "")
             + (f"{self.listings_reused} listing(s) already in hand, "
                if self.listings_reused else "")
+            + (f"{self.clip_windows_read} clip window(s), "
+               f"{self.clip_windows_prefetched} of them bought a match ahead, "
+               if self.clip_windows_read else "")
             + (f"{self.frames_read} VOD frame(s) read, " if self.frames_read else "")
             + (f"{self.frames_spare} read beside them and not needed, "
                if self.frames_spare else "")
@@ -969,6 +998,32 @@ def _warm_next(lookups: "Lookups", row, my_name: str,
     except Exception as exc:  # a hint must never fail a scan
         log.debug("Could not warm the next match: %s", exc)
     return None
+
+
+def _warm_clips(lookups: "Lookups", row, game_id: str | None) -> None:
+    """Buy the next match's clip pool while this match's frames are read.
+
+    Deliberately not part of `_warm_next`, which is the future the main
+    thread waits on. A light match - one where nobody had a broadcast - is
+    already paced by that wait rather than by any work of its own: 84 of them
+    cost 0.74s each on `artifact#natty`, against 38 broadcast listings the
+    warmer had bought eight wide. Putting another second of `/helix/clips` in
+    front of that would have made the cheap case slower to make the expensive
+    case faster, which is not a trade this budget allows.
+
+    So it goes on an executor nothing ever waits on, and it depends on
+    nothing: a clip window is `game_id` and two timestamps, all of which the
+    row already carries. If it lands, the match finds the pool in hand; if it
+    does not, the match buys it exactly as it did before.
+    """
+    if not game_id:
+        return
+    try:
+        match = Match.model_validate(json.loads(row["raw_json"]))
+        start, end = match_window(match)
+        lookups.clips(game_id, start, end, ahead=True)
+    except Exception as exc:  # a hint must never fail a scan
+        log.debug("Could not warm the next match's clips: %s", exc)
 
 
 def covering_vod(vods: list[Vod], start: int, end: int) -> Vod | None:
@@ -1368,7 +1423,8 @@ class Lookups:
     """
 
     __slots__ = ("client", "_searches", "_listings", "_bios", "_lock",
-                 "report", "_unwritten", "db_path", "game_id")
+                 "report", "_unwritten", "db_path", "game_id",
+                 "_clips", "_clipping")
 
     def __init__(self, client: TwitchClient, report: ResolveReport,
                  db_path=None, game_id: str | None = None) -> None:
@@ -1389,7 +1445,14 @@ class Lookups:
         # not touch the database, so what it learns is persisted by the main
         # thread the moment it asks for the same channels.
         self._unwritten: set[str] = set()
-        self._lock = threading.Lock()
+        # Clip pools by match window, and the windows a thread is fetching
+        # right now. A condition rather than a plain lock because the warmer
+        # and the main thread want the same window whenever the warmer has
+        # not finished in time, and two `/helix/clips` walks for one answer
+        # is five requests spent to learn what is already on its way.
+        self._clips: dict[tuple[str, int, int], list[dict]] = {}
+        self._clipping: set[tuple[str, int, int]] = set()
+        self._lock = threading.Condition()
 
     # ---- Layer 1 -------------------------------------------------------
 
@@ -1599,6 +1662,71 @@ class Lookups:
             self.report.bios_read += len(fetch)
         return {cid: self._bios[cid] for cid in channel_ids if cid in self._bios}
 
+    # ---- Layer 4 --------------------------------------------------------
+
+    def clips(self, game_id: str, start: int, end: int,
+              *, ahead: bool = False) -> list[dict]:
+        """Every Valorant clip created during one match, asked once.
+
+        This is the whole of Layer 4's generation step and it was the largest
+        thing on the critical path. Measured on `razL#bibi`, 2026-12-02: 30.6s
+        of a 69.0s resolve, five `/helix/clips` requests a match at about a
+        second, on the main thread, for every match in the scan - against 1.0s
+        for sixty broadcast listings, which `warm` had already bought a match
+        ahead. The listings were the ones the plan called 75% of the bill.
+
+        Nothing about fetching a clip pool needs the database, so there was no
+        reason for it to sit in front of the frames rather than inside them.
+
+        `CLIP_WINDOW_LIMIT` lives here rather than at the call site because
+        the warmer and the match have to ask for the same pool: a limit in two
+        places would hand back a differently-sized answer depending on which
+        thread got there first, and `channels_worth_listing`'s docstring says
+        why a drifting copy of a rule like that is invisible rather than loud.
+
+        A failure is not remembered. Everywhere else here a failed fetch is
+        kept, because "we could not look" and "there was nothing there" must
+        never collapse into each other - but those are answers about a
+        channel, and this is one question the match itself will ask again a
+        moment later. Remembering the warmer's bad luck would turn a
+        transient error on a thread nobody waits on into a whole match with
+        no Layer 4, which is a silent false negative bought for nothing.
+
+        `ahead` says only who is asking, so that the report can count the
+        walks a warmer did against the walks there were. A warmer that never
+        lands spends the same requests one match earlier and is invisible in
+        the wall clock of any single run.
+        """
+        key = (game_id, int(start), int(end))
+        with self._lock:
+            while True:
+                if key in self._clips:
+                    return self._clips[key]
+                if key not in self._clipping:
+                    self._clipping.add(key)
+                    break
+                self._lock.wait()
+        try:
+            got = self.client.clips_in_window(
+                game_id, _iso(start), _iso(end + CLIP_WINDOW_TAIL_S),
+                limit=CLIP_WINDOW_LIMIT,
+            )
+        except BaseException:
+            with self._lock:
+                self._clipping.discard(key)
+                self._lock.notify_all()
+            raise
+        with self._lock:
+            self._clips[key] = got
+            while len(self._clips) > CLIP_WINDOWS_KEPT:
+                self._clips.pop(next(iter(self._clips)))
+            self._clipping.discard(key)
+            self._lock.notify_all()
+        self.report.clip_windows_read += 1
+        if ahead:
+            self.report.clip_windows_prefetched += 1
+        return got
+
 
 def gather_evidence(
     client: TwitchClient,
@@ -1736,7 +1864,9 @@ def clip_derived_candidates(
         return []
     lookups = lookups if lookups is not None else Lookups(client, report)
     try:
-        clips = client.clips_in_window(game_id, _iso(start), _iso(end + 60), limit=500)
+        # Through the scan's memory rather than straight at the client, so
+        # that the thread running a match ahead can have bought this already.
+        clips = lookups.clips(game_id, start, end)
     except Exception as exc:
         report.errors.append(f"clip window lookup failed: {exc}")
         return []
@@ -2444,6 +2574,12 @@ def resolve_recent(
             # a broadcast is 2.4s of subprocess, and the whole point is that
             # it happens inside the frame reading rather than in front of it.
             vodder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vods")
+            # And a third, for Layer 4's clip pool. Its own rather than
+            # shared with the vodder because that one spends most of its
+            # life blocked on the warmer's future, and a queue behind a
+            # sixty-second wait is not a head start. Nothing waits on this
+            # one either.
+            clipper = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clips")
             try:
                 # A second wave exists because ingest no longer buys every
                 # match before the first broadcast is opened: the ones a
@@ -2456,7 +2592,7 @@ def resolve_recent(
                         conn, client, cfg, rows, report=report,
                         game_id=game_id, watcher=watcher, cancel=cancel,
                         lookups=lookups, warmer=warmer, vodder=vodder,
-                        on_match=on_match,
+                        clipper=clipper, on_match=on_match,
                     )
                     if more is None or cancel.cancelled:
                         break
@@ -2483,13 +2619,14 @@ def resolve_recent(
                 # fetched is written down on the way out.
                 warmer.shutdown(wait=False, cancel_futures=True)
                 vodder.shutdown(wait=False, cancel_futures=True)
+                clipper.shutdown(wait=False, cancel_futures=True)
                 lookups.write_down(conn)
                 conn.commit()
     return report
 
 
 def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
-                  cancel, lookups, warmer, vodder, on_match):
+                  cancel, lookups, warmer, vodder, clipper, on_match):
     """The scan loop itself, so that the thread running a match ahead of it
     is shut down by one `finally` rather than by every path out of here."""
     ahead: "Future | None" = None
@@ -2534,6 +2671,10 @@ def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
             # playlists for whatever broadcasts they turn out to point at.
             vodder.submit(_warm_vods, lookups, watcher, nxt,
                           cfg.riot_name, cfg.riot_tag, ahead)
+            # Layer 4's pool for that match, which depends on neither of
+            # the above and was the largest thing left on the critical
+            # path: 44% of a resolve, measured on `razL#bibi`.
+            clipper.submit(_warm_clips, lookups, nxt, game_id)
         # The attempt is written down before the work, not after it.
         # A match killed part-way - a deploy, a host that stops on a
         # timer - otherwise leaves no trace it was ever tried, so the

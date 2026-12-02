@@ -1176,3 +1176,196 @@ def test_a_listing_that_was_simply_empty_is_not_counted_as_a_failure():
 
     assert report.listings_failed == 0
     assert "could not fetch" not in report.summary()
+
+
+# ------------------------------------- Layer 4's pool, bought a match ahead
+
+class _ClipCounter:
+    """A Twitch stand-in that counts clip-window walks and can stall or fail."""
+
+    def __init__(self, *, fail_times=0, gate=None):
+        self.calls = []
+        self.fail_times = fail_times
+        self.gate = gate
+        self._lock = threading.Lock()
+
+    def clips_in_window(self, game_id, started_at, ended_at, *, limit=200):
+        with self._lock:
+            self.calls.append((game_id, started_at, ended_at, limit))
+            mine = len(self.calls)
+        if self.gate is not None:
+            self.gate.wait(5)
+        if mine <= self.fail_times:
+            raise RuntimeError("clips exploded")
+        return [{"broadcaster_id": "c1", "broadcaster_login": "someone",
+                 "broadcaster_name": "Someone"}]
+
+    def users(self, *, logins=None, ids=None):
+        return []
+
+
+def test_the_clip_window_is_bought_once_however_many_threads_want_it():
+    """The warmer and the match want the same pool whenever the warmer has not
+    finished in time, and `/helix/clips` is a five-request walk. Without an
+    in-flight guard the head start would cost exactly what it saves, and the
+    Twitch bucket has only 45s of slack above the request floor on a hundred
+    matches - so spending ten requests to learn one thing is not free."""
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    gate = threading.Event()
+    tw = _ClipCounter(gate=gate)
+    shared = Lookups(tw, ResolveReport())
+    out = []
+
+    def ask():
+        out.append(shared.clips("516575", 100, 200))
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for t in threads:
+        t.start()
+    # Let every thread reach the guard before the first walk is allowed to
+    # finish, which is the race this is about rather than a lucky ordering.
+    time.sleep(0.2)
+    gate.set()
+    for t in threads:
+        t.join(5)
+
+    assert len(tw.calls) == 1, f"one window, {len(tw.calls)} walks"
+    assert len(out) == 4
+    assert all(got is out[0] for got in out), "threads got different pools"
+
+
+def test_a_match_finds_the_clip_pool_the_warmer_bought(sample_payload):
+    """The contract, and the reason for the whole change: by the time a match
+    runs Layer 4, its clip pool is already in hand. Measured on `razL#bibi`
+    2026-12-02, this stage was 30.6s of a 69.0s resolve - 44%, the largest
+    thing left on the critical path - at five requests a match for every
+    match in the scan."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from clipsvalorant import resolve as resolve_mod
+    from clipsvalorant.models import Match
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    tw = _ClipCounter()
+    report = ResolveReport()
+    shared = Lookups(tw, report)
+    row = _row(sample_payload)
+
+    resolve_mod._warm_clips(shared, row, "516575")
+    assert len(tw.calls) == 1, "the warmer did not buy the pool"
+
+    match = Match.model_validate(json.loads(row["raw_json"]))
+    start, end = resolve_mod.match_window(match)
+    with db.session(Path(tempfile.mkdtemp()) / "x.db") as conn:
+        resolve_mod.clip_derived_candidates(
+            conn, tw, match, [match.players[0]], start, end, "516575",
+            report, shared,
+        )
+
+    assert len(tw.calls) == 1, "the match walked the clip window again"
+
+
+def test_the_match_and_the_warmer_ask_for_the_same_clip_pool(sample_payload):
+    """One home for the limit and the tail. Asked with a different size the
+    answer is a different pool, so the match would walk it again and the
+    warming would be pure cost - and `channels_worth_listing` records why a
+    rule with two copies drifts in silence rather than loudly."""
+    import json
+
+    from clipsvalorant import resolve as resolve_mod
+    from clipsvalorant.models import Match
+
+    tw = _ClipCounter()
+    row = _row(sample_payload)
+    resolve_mod._warm_clips(
+        resolve_mod.Lookups(tw, resolve_mod.ResolveReport()), row, "516575")
+
+    match = Match.model_validate(json.loads(row["raw_json"]))
+    start, end = resolve_mod.match_window(match)
+    game_id, started_at, ended_at, limit = tw.calls[0]
+    assert game_id == "516575"
+    assert limit == resolve_mod.CLIP_WINDOW_LIMIT
+    assert started_at == resolve_mod._iso(start)
+    assert ended_at == resolve_mod._iso(end + resolve_mod.CLIP_WINDOW_TAIL_S)
+
+
+def test_a_clip_window_that_failed_is_asked_again(sample_payload):
+    """Everywhere else here a failed fetch is remembered, because "we could
+    not look" and "there was nothing there" must never collapse into each
+    other. A clip window is the exception, and deliberately: it is bought on a
+    thread nobody waits on, and the match asks again a moment later. Keeping
+    the warmer's bad luck would turn one transient error into a whole match
+    with no Layer 4, which is a silent false negative bought for nothing."""
+    from clipsvalorant import resolve as resolve_mod
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    tw = _ClipCounter(fail_times=1)
+    shared = Lookups(tw, ResolveReport())
+    row = _row(sample_payload)
+
+    # The warmer swallows it, as every hint here does.
+    resolve_mod._warm_clips(shared, row, "516575")
+    assert len(tw.calls) == 1
+
+    got = shared.clips("516575", 100, 200)
+    assert len(tw.calls) == 2, "the failure was remembered as an answer"
+    assert got, "the second ask got nothing"
+
+
+def test_the_warmer_the_main_thread_waits_on_buys_no_clips(sample_payload):
+    """The trade this change is not allowed to make. A light match - nobody in
+    the lobby had a broadcast - does almost no work of its own and is paced by
+    the wait on `_warm_next`: 84 of them cost 0.74s each on `artifact#natty`.
+    Putting a second of `/helix/clips` inside that future would make the cheap
+    case slower to make the expensive case faster, and 84 of a hundred matches
+    are the cheap case."""
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    tw = FakeTwitch()
+    clips = _ClipCounter()
+    # One object, so a clip walk through either route would be counted.
+    tw.clips_in_window = clips.clips_in_window
+    shared = Lookups(tw, ResolveReport(), game_id="516575")
+
+    shared.warm(["somebody", "another"], 100, 200)
+
+    assert clips.calls == [], "the future the main thread waits on bought clips"
+
+
+def test_a_clip_window_says_whether_a_warmer_or_a_match_walked_it(sample_payload):
+    """A warmer that never lands is invisible: it spends the same requests one
+    match earlier, finds the same candidates, and reads identically in the
+    wall clock of a single run. The only way to tell a head start from a
+    reshuffle is to count both, so the report does."""
+    from clipsvalorant import resolve as resolve_mod
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    tw = _ClipCounter()
+    report = ResolveReport()
+    shared = Lookups(tw, report)
+
+    resolve_mod._warm_clips(shared, _row(sample_payload), "516575")
+    shared.clips("516575", 900, 1800)
+
+    assert report.clip_windows_read == 2
+    assert report.clip_windows_prefetched == 1, "the warmer's walk was not counted"
+    assert "1 of them bought a match ahead" in report.summary()
+
+
+def test_only_a_few_clip_pools_are_kept_at_once(sample_payload):
+    """Five hundred clips is about 160 KB, and every other thing `Lookups`
+    remembers is a handful of rows. Held for a whole scan that is 16 MB at a
+    hundred matches and 40 MB at the 250 the page allows, on a box with 952 MB
+    and onnxruntime already resident. Only the next match's pool is ever
+    bought ahead, so there is nothing to keep beyond a couple."""
+    from clipsvalorant.resolve import CLIP_WINDOWS_KEPT, Lookups, ResolveReport
+
+    tw = _ClipCounter()
+    shared = Lookups(tw, ResolveReport())
+    for n in range(CLIP_WINDOWS_KEPT + 6):
+        shared.clips("516575", n * 1000, n * 1000 + 900)
+
+    assert len(shared._clips) <= CLIP_WINDOWS_KEPT

@@ -380,3 +380,41 @@ and the listings a match ahead and does not warm this.
   5's recall measurement - does a confirmed channel turn up in a sweep - still
   cannot be taken. That measurement gates section 3b, which is the only thing
   that removes the listings.
+
+### 8a. Layer 4's pool bought a match ahead, and what the A/B could and could not show
+
+Four cold arms, `topful#thv`, 30 matches, alternating base/warm/warm/base, a
+data directory of its own per arm so each carries its own account database,
+its own `twitch.db` and its own frame cache - both arms genuinely cold on the
+same name, which is the only way to take this without the account itself
+being the variable.
+
+| arm | wall | resolve | clip stage on the main thread | main-thread Twitch calls |
+|---|---:|---:|---:|---:|
+| base 1 | 179.3s | 153.2s | 19.2s | 112 |
+| warm 1 | 146.8s | 136.8s | **8.0s** | **44** |
+| warm 2 | 135.8s | 128.8s | **6.4s** | **44** |
+| base 2 | 144.2s | 131.0s | 18.7s | 111 |
+
+**The mechanism works, and the proof is a count rather than a timing.**
+Main-thread Twitch requests fell from ~111 to 44, identically in both warm
+runs, and the report says **29 of 30 clip windows were bought a match ahead** -
+the one that was not is the first match, which has no predecessor to warm it.
+The stage's own main-thread time went from 19.0s to 7.2s on average and the
+arms do not overlap: the slowest warm run beat the fastest base run by more
+than ten seconds on this stage. What is left is the bio half plus working the
+pool, which is where `lookup_bios@main` already sat at 4.1s.
+
+**The total wall clock does not show it, and must not be claimed to.** Base
+resolves were 153.2s and 131.0s; warm were 136.8s and 128.8s. The spread
+inside the base arm is 22.2s and the gap between the arms is 9.3s, so two
+runs an arm cannot resolve this. The reason is visible in the same
+attribution: `stage_watch@main` was 56.4s, 48.3s, 42.0s and 41.2s across the
+four runs - a 15s spread that depends on which broadcasts were still alive
+that minute, and it swamps the saving. On a hundred matches the stage saving
+projects to about 39s, roughly a tenth of a 387s scan.
+
+So: **a real and measured reduction in main-thread work and in requests on the
+critical path, not yet a demonstrated reduction in scan time.** Settling the
+second needs more arms than this, and frame-reading variance is what has to be
+controlled for - which is the next thing on the list anyway.
