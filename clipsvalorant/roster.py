@@ -59,6 +59,19 @@ SWEEP_EVERY_S = 120
 # the table growing without bound.
 KEEP_LIVE_DAYS = 60
 
+# A sweep that lands later than this leaves a hole, and a hole is a stretch
+# where "no broadcast" and "we were not looking" cannot be told apart. Three
+# sweep periods, so one slow pass or one restart does not invalidate a
+# fortnight of recording, and anything longer is treated as the index having
+# been asleep.
+MAX_SWEEP_GAP_S = 3 * SWEEP_EVERY_S
+
+# The longest a Twitch broadcast can run, used only to put a floor under the
+# interval query in `live_during` so SQLite can use the index. Twitch's own
+# limit is 48 hours; generous is free here and a wrong-but-too-large value
+# only costs a slightly wider range scan.
+MAX_BROADCAST_S = 72 * 3600
+
 
 @dataclass
 class SweepReport:
@@ -149,6 +162,10 @@ def sweep_once(client: TwitchClient, conn: sqlite3.Connection,
         "SELECT COUNT(*) FROM shared.twitch_live WHERE first_seen_epoch = ?",
         (now_epoch,),
     ).fetchone()[0]
+    conn.execute(
+        "INSERT OR REPLACE INTO shared.twitch_sweep (at_epoch, channels) "
+        "VALUES (?,?)", (now_epoch, len(seen)))
+    conn.commit()
     report.channels = len(seen)
     report.seconds = time.time() - begun
     return report
@@ -158,8 +175,10 @@ def prune(conn: sqlite3.Connection, *, days: int = KEEP_LIVE_DAYS) -> int:
     cutoff = int(time.time()) - days * 86400
     cur = conn.execute("DELETE FROM shared.twitch_live WHERE last_seen_epoch < ?",
                        (cutoff,))
+    gone = cur.rowcount or 0
+    conn.execute("DELETE FROM shared.twitch_sweep WHERE at_epoch < ?", (cutoff,))
     conn.commit()
-    return cur.rowcount or 0
+    return gone
 
 
 def live_during(conn: sqlite3.Connection, start: int, end: int,
@@ -167,27 +186,75 @@ def live_during(conn: sqlite3.Connection, start: int, end: int,
     """Channels whose broadcast overlapped [start, end], mapped to a stream id.
 
     An interval query and nothing else - this is the whole point of the
-    table. The index on `(started_epoch, last_seen_epoch)` makes it a range
-    scan rather than a table scan.
+    table.
+
+    The lower bound on `started_epoch` is not cosmetic. Written as the
+    obvious `started_epoch <= end AND last_seen_epoch >= start`, SQLite can
+    only use the leading column of the index and then walks every broadcast
+    that ever began before this match - which on a fortnight of sweeping is
+    most of the table, once per match. Bounding the start from below as well
+    turns it into the short range scan it should have been, and the bound is
+    sound because a Twitch broadcast cannot outlive `MAX_BROADCAST_S`.
     """
     sql = ("SELECT channel_id, stream_id FROM shared.twitch_live "
-           "WHERE started_epoch <= ? AND last_seen_epoch >= ?")
-    args: list[object] = [end, start]
+           "WHERE started_epoch BETWEEN ? AND ? AND last_seen_epoch >= ?")
+    args: list[object] = [start - MAX_BROADCAST_S, end, start]
     if game_id:
         sql += " AND game_id = ?"
         args.append(game_id)
     return {r["channel_id"]: r["stream_id"] for r in conn.execute(sql, args)}
 
 
-def covered_since(conn: sqlite3.Connection) -> int | None:
-    """The earliest moment this index can be trusted to be complete.
+def live_during_if_covered(conn: sqlite3.Connection, start: int, end: int,
+                           *, game_id: str | None = None,
+                           now: int | None = None) -> set[str] | None:
+    """Who was on Valorant during [start, end], or None if we were not watching.
 
-    Before the first sweep there is nothing, and in the stretch between the
-    first sweep and the broadcasts it found already running the index holds
-    whatever Twitch's `started_at` said and nothing it observed. The honest
-    answer to "is this match covered" is therefore the first sweep's clock,
-    not the earliest `started_epoch` in the table.
+    The None is the whole safety of this. A scan asking about a fortnight
+    reaches back past the moment the index woke up, and an empty set there
+    would read as "nobody in this match was streaming" - which would rule out
+    every near-miss in every match older than the sweep, silently, and look
+    exactly like a quiet afternoon. So coverage is answered first and the
+    caller falls back to asking Twitch when the answer is no.
+
+    Coverage is judged against the *start* of the match. A sweep that began
+    halfway through it would miss a broadcast that had already stopped, and
+    that broadcast is precisely the one holding the early rounds.
     """
-    row = conn.execute(
-        "SELECT MIN(first_seen_epoch) AS t FROM shared.twitch_live").fetchone()
-    return row["t"] if row and row["t"] is not None else None
+    since = covered_since(conn, now=now)
+    if since is None or since > start:
+        return None
+    return set(live_during(conn, start, end, game_id=game_id))
+
+
+def covered_since(conn: sqlite3.Connection, *,
+                  max_gap_s: int = MAX_SWEEP_GAP_S,
+                  now: int | None = None) -> int | None:
+    """How far back this index can be trusted, as an epoch, or None.
+
+    Not the earliest row in the table, which is the tempting answer and the
+    wrong one twice over. A broadcast already running when sweeping started
+    contributes a `started_epoch` from before anything was observed, so the
+    table reaches further back than the sweep does. And a sweeper that was
+    down for a day leaves a hole that the rows either side of it say nothing
+    about - every channel that began and ended inside the hole is missing,
+    and a missing channel is indistinguishable from a channel that was not
+    streaming, which is exactly the false negative this whole index must not
+    manufacture.
+
+    So the sweeps themselves are recorded and this walks them backwards from
+    now, stopping at the first gap. What it returns is the start of the
+    current unbroken run, and a scan older than that falls back to asking
+    Twitch.
+    """
+    now = int(time.time()) if now is None else now
+    rows = [r[0] for r in conn.execute(
+        "SELECT at_epoch FROM shared.twitch_sweep ORDER BY at_epoch DESC")]
+    if not rows or now - rows[0] > max_gap_s:
+        return None
+    unbroken = rows[0]
+    for at in rows[1:]:
+        if unbroken - at > max_gap_s:
+            break
+        unbroken = at
+    return unbroken

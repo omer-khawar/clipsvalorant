@@ -177,3 +177,18 @@ CREATE TABLE IF NOT EXISTS twitch_listing (
     listed_at_epoch INTEGER NOT NULL,
     vod_count       INTEGER NOT NULL
 );
+
+-- Every sweep that finished, so that a gap in the recording can be seen.
+--
+-- `twitch_live` cannot show its own holes. A sweeper that was down for a day
+-- leaves no row for the channels that began and ended inside that day, and a
+-- missing channel reads exactly like a channel that was not streaming - the
+-- silent false negative this index exists to avoid, manufactured by the index
+-- itself. The rows either side of a hole say nothing about it, so the sweeps
+-- are written down separately and `covered_since` walks them.
+CREATE TABLE IF NOT EXISTS twitch_sweep (
+    at_epoch        INTEGER PRIMARY KEY,
+    channels        INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_twitch_live_started ON twitch_live (started_epoch);

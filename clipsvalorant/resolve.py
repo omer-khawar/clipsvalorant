@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from clipsvalorant import calibrate, cpu, db
+from clipsvalorant import calibrate, cpu, db, roster
 from clipsvalorant.cancel import Cancelled, CancelToken, NullToken
 from clipsvalorant.config import Config
 from clipsvalorant.models import Match, Player
@@ -91,6 +91,23 @@ MIN_OVERLAP = 0.6
 # which is two of the thirty-one matches this project has ever shown a
 # streamer in.
 MIN_PREFIX_LEN = 6
+
+# The floor when the roster can say who was broadcasting Valorant during the
+# match. Three, which is where it started, because the only reason it was
+# raised was cost: `NeoN#Rage` -> `twitch.tv/NeonQuin` was the failure, and
+# what fixed that was not the floor but `CERTAIN_NAMES = 4` names off a
+# post-game scoreboard and `other_valorant` withdrawing an alias when the
+# frames show somebody else's match. Loose generation, strict confirmation -
+# and the three ties a floor of six cannot reach (`vae#100` -> `vaerie`,
+# `yay` -> `yayster`, `Liv` -> `Livvcote`) are three of the fourteen
+# confirmations this project has ever made.
+#
+# It is affordable here only because a candidate below the floor now costs
+# a local interval query rather than a Twitch request. Measured
+# 2026-12-01, lowering the floor alone takes `yay` from a handful of prefix
+# candidates to 100 - which is why this is tied to the roster being able to
+# answer and is not simply a smaller number.
+MIN_PREFIX_LEN_LIVE = 3
 
 # Twitch lookups run this many at a time. They are round trips, not work:
 # the process is idle waiting for each one, and a lobby needs one name
@@ -289,6 +306,12 @@ class Evidence:
     # answers the actual question.
     frames_read: int = 0
     live_on_valorant: bool = False
+    # The roster saw this channel broadcasting Valorant while the match was
+    # being played. Recorded rather than inferred, and kept apart from
+    # `live_on_valorant`, which is `/helix/streams` answering about *now* and
+    # so only means anything for a match that has just finished. This one is
+    # historical and is the reason the channel was worth a listing at all.
+    live_on_valorant_then: bool = False
     lobby_names_seen: tuple[str, ...] = ()
     me_seen_in_vod: bool = False
     valorant_ui_frames: int = 0
@@ -528,6 +551,10 @@ class ResolveReport:
     # a `likely` that the same scan found when nothing failed.
     listings_failed: int = 0
     listings_known: int = 0
+    # Matches the roster was awake for, and so could answer locally. The rest
+    # fell back to asking Twitch about every near-miss, which is what a scan
+    # reaching back past the index always will.
+    roster_matches: int = 0
     # Listings read back whole from `shared.twitch_vod` rather than fetched,
     # because the channel was listed after this match had already ended.
     # Apart from `listings_known`, which is only the empty answer: this one
@@ -915,10 +942,10 @@ def _warm_next(lookups: "Lookups", row, my_name: str,
         me = match.find_me(my_name, my_tag)
         if me is None:
             return
-        _, end = match_window(match)
+        start, end = match_window(match)
         names = [p.name for p in match.players if p.puuid != me.puuid]
         if names:
-            return lookups.warm(names, end)
+            return lookups.warm(names, start, end)
     except Exception as exc:  # a hint must never fail a scan
         log.debug("Could not warm the next match: %s", exc)
     return None
@@ -997,34 +1024,62 @@ def _warm_vods(lookups: "Lookups", watcher, row, my_name: str, my_tag: str,
         log.debug("Could not warm the next match's broadcasts: %s", exc)
 
 
-def channels_worth_listing(name: str, hits: list[dict]) -> list[str]:
-    """Which channels a name search makes candidates of, as ids.
+def candidate_hits(
+    name: str, hits: list[dict], *, live: "set[str] | None" = None,
+) -> list[tuple[dict, bool, bool]]:
+    """Which search hits become candidates, each with (exact, prefix).
 
-    The same predicate `resolve_match` applies below, factored out because
-    the prefetcher needs it too and two copies would drift - and a drifting
-    copy here would prefetch the wrong listings, which is invisible: the
-    scan would simply be slower and nobody would know why.
+    One copy of the rule, in one place, because three things apply it: the
+    match, the prefetcher a match ahead, and the playlist warmer behind that.
+    A drifting copy is invisible - the prefetcher would warm the wrong
+    listings and the scan would simply be slower with nothing to say why -
+    and `resolve_match` used to carry its own inline duplicate of exactly
+    this loop.
+
+    `live` is the set of channels the roster saw broadcasting Valorant while
+    this match was being played, and it changes the whole shape of the
+    question. Without it the only thing separating a near-miss worth a
+    broadcast listing from one that is not is the name itself, so the floor
+    has to be high and the count has to be capped - and OPEN.md section 5
+    measures what that costs: three of fourteen confirmations unreachable at
+    a floor of six, three more sitting outside a cap of six. With it, a
+    prefix candidate is worth listing exactly when the channel was in fact
+    streaming Valorant at the time, which is a better question than either
+    constant was approximating, and cheaper: every other near-miss costs
+    nothing because it is never asked about.
     """
     target = normalise(name)
-    out: list[str] = []
+    floor = MIN_PREFIX_LEN_LIVE if live is not None else MIN_PREFIX_LEN
+    out: list[tuple[dict, bool, bool]] = []
     near = 0
     for hit in hits:
         login = hit.get("broadcaster_login", "")
         display = hit.get("display_name", "")
         exact = normalise(login) == target or normalise(display) == target
-        prefix = not exact and len(target) >= MIN_PREFIX_LEN and (
-            _prefix_related(name, login, min_len=MIN_PREFIX_LEN)
-            or _prefix_related(name, display, min_len=MIN_PREFIX_LEN)
+        prefix = not exact and len(target) >= floor and (
+            _prefix_related(name, login, min_len=floor)
+            or _prefix_related(name, display, min_len=floor)
         )
-        if prefix:
-            if near >= MAX_PREFIX_CANDIDATES:
-                continue
-            near += 1
         if not (exact or prefix):
             continue
+        if prefix:
+            if live is not None:
+                # The roster answers it, so the cap has nothing left to do.
+                if hit.get("id") not in live:
+                    continue
+            elif near >= MAX_PREFIX_CANDIDATES:
+                continue
+            near += 1
         if hit.get("id"):
-            out.append(hit["id"])
+            out.append((hit, exact, prefix))
     return out
+
+
+def channels_worth_listing(name: str, hits: list[dict], *,
+                           live: "set[str] | None" = None) -> list[str]:
+    """Which channels a name search makes candidates of, as ids."""
+    return [hit["id"] for hit, _exact, _prefix in
+            candidate_hits(name, hits, live=live)]
 
 
 def _prefix_related(a: str, b: str, *, min_len: int = 3) -> bool:
@@ -1293,12 +1348,16 @@ class Lookups:
     """
 
     __slots__ = ("client", "_searches", "_listings", "_bios", "_lock",
-                 "report", "_unwritten", "db_path")
+                 "report", "_unwritten", "db_path", "game_id")
 
     def __init__(self, client: TwitchClient, report: ResolveReport,
-                 db_path=None) -> None:
+                 db_path=None, game_id: str | None = None) -> None:
         self.client = client
         self.report = report
+        # So that the thread warming the next match asks the roster the same
+        # question the match will. `channels_worth_listing`'s docstring says
+        # why a drifting copy of this rule is invisible rather than loud.
+        self.game_id = game_id
         # Where the prefetch thread opens its own read-only connection. A
         # SQLite connection belongs to the thread that made it, and every
         # write here stays on the main one, so this is only ever read from.
@@ -1375,7 +1434,8 @@ class Lookups:
             _remember_archive_state(conn, cid, bool(vods))
             _remember_listing(conn, cid, vods)
 
-    def warm(self, names: list[str], match_end: int) -> set[str]:
+    def warm(self, names: list[str], match_start: int,
+             match_end: int) -> set[str]:
         """Fetch the next match's searches and listings, off the main thread.
 
         Returns the channels this match makes candidates of, whether or not
@@ -1402,30 +1462,41 @@ class Lookups:
         candidates: set[str] = set()
         try:
             answers = self.search(names)
-            for name, hits in answers.items():
-                if isinstance(hits, list):
-                    candidates.update(channels_worth_listing(name, hits))
-            with self._lock:
-                wanted = candidates - set(self._listings)
-            if not wanted:
-                return candidates
             known: set[str] = set()
             stored: dict[str, list[Vod]] = {}
+            live: set[str] | None = None
+            ro = None
             if self.db_path is not None:
                 try:
                     ro = sqlite3.connect(
                         f"file:{Path(self.db_path).as_posix()}?mode=ro", uri=True)
                     ro.row_factory = sqlite3.Row
+                    db.attach_shared(ro, Path(self.db_path), read_only=True)
+                    live = roster.live_during_if_covered(
+                        ro, match_start, match_end, game_id=self.game_id)
+                except sqlite3.Error:
+                    if ro is not None:
+                        ro.close()
+                    ro = None
+            try:
+                for name, hits in answers.items():
+                    if isinstance(hits, list):
+                        candidates.update(
+                            channels_worth_listing(name, hits, live=live))
+                with self._lock:
+                    wanted = candidates - set(self._listings)
+                if not wanted:
+                    return candidates
+                if ro is not None:
                     try:
-                        db.attach_shared(ro, Path(self.db_path), read_only=True)
                         stored = _stored_listings(ro, sorted(wanted), match_end)
                         known = _no_archive_before(
                             ro, sorted(wanted - set(stored)), match_end)
-                    finally:
-                        ro.close()
-                except sqlite3.Error:
-                    known = set()
-                    stored = {}
+                    except sqlite3.Error:
+                        known, stored = set(), {}
+            finally:
+                if ro is not None:
+                    ro.close()
             if stored:
                 # Already on disk and already written down, so these go into
                 # the scan's memory without joining `_unwritten`: writing them
@@ -1889,6 +1960,16 @@ def resolve_match(
 
     others = [p for p in match.players if p.puuid != my_puuid]
 
+    # What the roster saw while this match was being played, if it was awake
+    # for it. `None` rather than an empty set when it was not: "nobody was
+    # streaming" and "we were not watching" are the same distinction
+    # `_prefetch_videos` keeps between an empty listing and a failed one, and
+    # collapsing them here would quietly rule out every near-miss in every
+    # match older than the index.
+    live_then = roster.live_during_if_covered(conn, start, end, game_id=game_id)
+    if live_then is not None:
+        report.roster_matches += 1
+
     # Layer 1's name search is one HTTP round trip per player and nine of them
     # in a row is nine round trips of waiting. They do not depend on each
     # other, so they go out together; everything that touches the database
@@ -1931,30 +2012,18 @@ def resolve_match(
                     f"{unsearchable[player.puuid]}"
                 )
                 continue
-            target = normalise(player.name)
             hits = searches.get(player.puuid, [])
-            near = 0
-            for hit in hits:
-                login = hit.get("broadcaster_login", "")
-                display = hit.get("display_name", "")
-                exact = normalise(login) == target or normalise(display) == target
-                # Twitch returns search results by relevance, so the first few
-                # near-misses are the plausible ones.
-                prefix = not exact and len(target) >= MIN_PREFIX_LEN and (
-                    _prefix_related(player.name, login, min_len=MIN_PREFIX_LEN)
-                    or _prefix_related(player.name, display, min_len=MIN_PREFIX_LEN)
-                )
-                if prefix:
-                    if near >= MAX_PREFIX_CANDIDATES:
-                        continue
-                    near += 1
-                if not (exact or prefix):
-                    continue
+            for hit, exact, prefix in candidate_hits(player.name, hits,
+                                                     live=live_then):
                 _remember_channel(conn, hit)
-                cand = Candidate(match.id, player, hit["id"], login, display,
+                cand = Candidate(match.id, player, hit["id"],
+                                 hit.get("broadcaster_login", ""),
+                                 hit.get("display_name", ""),
                                  "name_match" if exact else "name_prefix")
                 cand.evidence.name_exact = exact
                 cand.evidence.name_prefix = prefix
+                cand.evidence.live_on_valorant_then = bool(
+                    live_then and hit["id"] in live_then)
                 candidates.append(cand)
             report.name_candidates += len(candidates)
 
@@ -1985,7 +2054,21 @@ def resolve_match(
     # /helix/users takes a hundred ids, and this was being called with one:
     # a lobby of forty candidates was forty round trips in a row, and the
     # same channels again in the next match.
-    lookups.bios([c.channel_id for c in everyone], conn)
+    #
+    # Asked only of the candidates a bio can change anything for, which is
+    # the half of this that was wrong. `gather_evidence` returns before it
+    # reads a bio unless the channel has a broadcast holding enough of the
+    # match, and batching had made each bio cheap while quietly multiplying
+    # how many were bought: 211 requests over a hundred matches, covering
+    # 8,786 channels, to answer a question about the 208 of them that had a
+    # broadcast at all. "Count requests, not items" with the sign flipped -
+    # a hundred ids a request is only cheap if the ids are ones you need.
+    lookups.bios(
+        [c.channel_id for c in everyone
+         if isinstance(listings.get(c.channel_id), list)
+         and covering_vod(listings[c.channel_id], start, end) is not None],
+        conn,
+    )
 
     # Evidence first for the whole lobby, because it is what decides which
     # broadcasts are worth opening - and only then are those opened, all at
@@ -2325,7 +2408,8 @@ def resolve_recent(
             # asked for its broadcast listing once per match it was a
             # candidate in - 1,191 calls covering 920 channels on a cold
             # fourteen-day scan, one channel asked about 29 times.
-            lookups = Lookups(client, report, db_path=cfg.db_path)
+            lookups = Lookups(client, report, db_path=cfg.db_path,
+                              game_id=game_id)
             done = {r["id"] for r in rows}
             # And one thread running a match ahead. A scan alternates
             # between waiting on Twitch and reading frames, and the two

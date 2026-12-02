@@ -877,3 +877,120 @@ def test_a_listing_that_hit_its_ceiling_does_not_delete_what_it_could_not_reach(
         _prefetch_videos(recent, {"c1"}, ResolveReport(), conn, 1000)
         left = {r[0] for r in conn.execute("SELECT id FROM twitch_vod")}
     assert "ancient" in left and len(left) == LISTING_CEILING + 1
+
+
+# --- the roster deciding who is worth a listing -------------------------
+
+
+def _sweeping(conn, *, since: int, until: int, every: int = 120) -> None:
+    """Record an unbroken run of sweeps over [since, until]."""
+    at = since
+    while at <= until:
+        conn.execute("INSERT OR REPLACE INTO twitch_sweep (at_epoch, channels) "
+                     "VALUES (?,?)", (at, 1))
+        at += every
+
+
+def _was_live(conn, channel_id: str, start: int, end: int,
+              game_id: str = "516575") -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO twitch_live (stream_id, channel_id, login, "
+        "game_id, title, started_epoch, last_seen_epoch, first_seen_epoch) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (f"s-{channel_id}", channel_id, channel_id, game_id, "", start, end, start))
+
+
+def test_a_match_the_roster_was_not_awake_for_is_answered_as_before():
+    """An index that was asleep must say so, not say nobody was streaming.
+
+    A scan reaches back a fortnight and the sweep has only been running since
+    whenever the box was last up. An empty answer there would rule out every
+    near-miss in every older match at once - silently, and looking exactly
+    like an ordinary afternoon where nobody in the lobby happened to be
+    streaming. This is the same distinction `_prefetch_videos` keeps between
+    an empty listing and a failed one.
+    """
+    from clipsvalorant import roster
+
+    with _fresh_db() as conn:
+        _sweeping(conn, since=10_000, until=20_000)
+        assert roster.live_during_if_covered(
+            conn, 5_000, 6_000, now=20_050) is None
+        assert roster.live_during_if_covered(
+            conn, 15_000, 16_000, now=20_050) == set()
+
+
+def test_a_gap_in_the_sweeping_is_not_coverage():
+    """A sweeper that was down leaves a hole its own rows cannot show.
+
+    Every channel that began and ended inside the hole is simply missing, and
+    a missing channel reads as a channel that was not streaming. So the
+    sweeps are recorded separately and coverage is the current unbroken run,
+    not the earliest row in the table.
+    """
+    from clipsvalorant import roster
+
+    with _fresh_db() as conn:
+        _sweeping(conn, since=10_000, until=12_000)
+        _sweeping(conn, since=50_000, until=60_000)
+        assert roster.covered_since(conn, now=60_050) == 50_000
+        assert roster.live_during_if_covered(
+            conn, 11_000, 11_500, now=60_050) is None
+
+
+def test_a_stale_roster_covers_nothing_at_all():
+    """If the sweeper is not running now, it cannot vouch for a minute ago."""
+    from clipsvalorant import roster
+
+    with _fresh_db() as conn:
+        _sweeping(conn, since=10_000, until=20_000)
+        assert roster.covered_since(conn, now=20_050) == 10_000
+        assert roster.covered_since(conn, now=99_000) is None
+
+
+def test_a_near_miss_the_roster_never_saw_is_not_worth_a_listing():
+    """The question the prefix floor and the cap were both approximating.
+
+    Without the roster the only thing separating a near-miss worth a
+    broadcast listing from one that is not is the name, so the floor has to
+    be high and the count capped - and OPEN.md section 5 measures what that
+    costs. With it, the question is simply whether the channel was in fact
+    streaming Valorant while the match was played.
+    """
+    from clipsvalorant.resolve import channels_worth_listing
+
+    hits = [
+        {"id": "a", "broadcaster_login": "vaerie", "display_name": "vaerie"},
+        {"id": "b", "broadcaster_login": "vaelynn", "display_name": "vaelynn"},
+    ]
+    assert channels_worth_listing("vae", hits, live={"a"}) == ["a"]
+    assert channels_worth_listing("vae", hits, live=set()) == []
+
+
+def test_a_three_letter_name_reaches_its_channel_once_the_roster_can_answer():
+    """`vae#100` -> `vaerie` is one of three confirmations a floor of six loses.
+
+    The floor was only ever about cost: a three-letter Riot ID resembles a
+    hundred channels and each one used to be a Twitch request. It is not
+    about confidence - confirmation is four lobby names off a post-game
+    scoreboard either way, which is a far stronger gate than the clip test
+    that let `NeoN#Rage` -> `NeonQuin` through when the floor was last three.
+    """
+    from clipsvalorant.resolve import channels_worth_listing
+
+    hits = [{"id": "a", "broadcaster_login": "vaerie", "display_name": "vaerie"}]
+    assert channels_worth_listing("vae", hits) == []
+    assert channels_worth_listing("vae", hits, live={"a"}) == ["a"]
+
+
+def test_an_exact_name_match_is_listed_whether_the_roster_saw_it_or_not():
+    """The roster decides among near-misses; it does not overrule a name.
+
+    Its recall is 99.2% and measured, not 100%, and the one candidate that
+    must never be lost to that last fraction is the channel actually called
+    what the player is called.
+    """
+    from clipsvalorant.resolve import channels_worth_listing
+
+    hits = [{"id": "a", "broadcaster_login": "curry", "display_name": "curry"}]
+    assert channels_worth_listing("Curry", hits, live=set()) == ["a"]

@@ -606,9 +606,15 @@ def test_a_failed_search_is_still_reported_in_a_later_match(resolved, sample_mat
     assert tw.searched.count(doomed) == 1, "and it should not have asked twice"
 
 
-def test_bios_arrive_in_one_request_not_one_each(resolved, sample_match):
+def test_bios_arrive_in_one_request_not_one_each(resolved, sample_match,
+                                                 sample_payload):
     """/helix/users takes a hundred ids and was being called with one, so a
-    lobby of forty candidates was forty round trips in a row."""
+    lobby of forty candidates was forty round trips in a row.
+
+    Every candidate here has a broadcast covering the match, because that is
+    the only kind whose bio is ever read - see the test below, which pins the
+    other half of the same rule.
+    """
     from clipsvalorant.resolve import Lookups, ResolveReport
 
     class Bios(FakeTwitch):
@@ -626,6 +632,11 @@ def test_bios_arrive_in_one_request_not_one_each(resolved, sample_match):
             finally:
                 self._leave()
 
+        def videos(self, channel_id, *, limit=100, kind="archive"):
+            with self._lock:
+                self.videos_calls.append(channel_id)
+            return [_vod_over(sample_payload, f"v-{channel_id}", channel_id)]
+
         def users(self, *, logins=None, ids=None):
             with self._lock:
                 self.user_calls.append(len(ids or []))
@@ -639,6 +650,37 @@ def test_bios_arrive_in_one_request_not_one_each(resolved, sample_match):
     assert tw.user_calls, "nobody's bio was read at all"
     assert len(tw.user_calls) == 1, f"one call expected, got {tw.user_calls}"
     assert tw.user_calls[0] > 1, "the batch held a single id"
+
+
+def test_no_bio_is_bought_for_a_channel_with_no_broadcast(resolved,
+                                                          sample_match):
+    """A bio can only change a verdict that got as far as a covering broadcast.
+
+    `gather_evidence` returns before it reads one otherwise, so every bio
+    bought for a channel with no archive was spent on nothing. Batching hid
+    it: /helix/users takes a hundred ids, which made each bio look free while
+    multiplying how many were bought. Measured on a cold hundred-match scan,
+    211 requests covering 8,786 channels to answer a question about the 208
+    of them that had a broadcast at all.
+    """
+    from clipsvalorant.resolve import Lookups, ResolveReport
+
+    class Bios(FakeTwitch):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.user_calls: list[int] = []
+
+        def users(self, *, logins=None, ids=None):
+            with self._lock:
+                self.user_calls.append(len(ids or []))
+            return []
+
+    tw = Bios()           # FakeTwitch.videos answers [] for every channel
+    report = ResolveReport()
+    resolved(tw, lookups=Lookups(tw, report), report=report)
+
+    assert tw.videos_calls, "the listings were not even asked for"
+    assert tw.user_calls == [], f"bios bought for nobody: {tw.user_calls}"
 
 
 def test_the_next_match_is_looked_up_while_this_one_is_being_read(cfg,
