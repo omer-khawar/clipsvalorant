@@ -573,6 +573,13 @@ class ResolveReport:
     searches_read: int = 0
     searches_known: int = 0
     frames_read: int = 0
+    # Frames a reader finished after a reader beside it had already settled
+    # the candidate. The price of reading several at once, and reported
+    # rather than buried: it is the one number that says whether the width of
+    # the machine is costing more than it saves. Measured over the 114
+    # watched candidates on disk it should come to about 3.5% of
+    # `frames_read`, because 95 of them spend the whole budget anyway.
+    frames_spare: int = 0
     calibrated: int = 0
     uncalibrated: int = 0
     # Ties that an earlier run wrote down as certain and this one read the
@@ -624,6 +631,8 @@ class ResolveReport:
             + (f"{self.listings_reused} listing(s) already in hand, "
                if self.listings_reused else "")
             + (f"{self.frames_read} VOD frame(s) read, " if self.frames_read else "")
+            + (f"{self.frames_spare} read beside them and not needed, "
+               if self.frames_spare else "")
             + (f"{self.aliases_dropped} earlier tie(s) withdrawn, "
                if self.aliases_dropped else "")
             + f"{len(self.confirmed)} confirmed, {len(self.likely)} likely, "
@@ -639,6 +648,10 @@ class Watcher:
     frames: FrameReader
     reader: Reader
     limit: int = MAX_FRAMES
+    # The readers that run beside `reader`, one engine each. Built with the
+    # watcher rather than with each candidate because starting an engine is
+    # a fifth of a second and there are a hundred-odd candidates in a scan.
+    spares: tuple[Reader, ...] = ()
 
     @property
     def ready(self) -> bool:
@@ -655,7 +668,14 @@ def build_watcher(cache_dir, *, limit: int = MAX_FRAMES) -> tuple["Watcher | Non
     missing = missing_tools()
     if missing:
         return None, f"{' and '.join(missing)} not on PATH"
-    watcher = Watcher(FrameReader(cache_dir), Reader(), limit=limit)
+    # How wide this machine can read, and how much of it each reader gets.
+    # On a host that grants one core this is (1, 1) and no spare is built, so
+    # the deployed box carries none of the cost of the laptop's concurrency.
+    wide, threads = cpu.readers()
+    watcher = Watcher(
+        FrameReader(cache_dir), Reader(threads=threads), limit=limit,
+        spares=tuple(Reader(threads=threads) for _ in range(wide - 1)),
+    )
     if not watcher.ready:
         return None, "no OCR engine (pip install 'clipsvalorant[vision]')"
     return watcher, ""
@@ -1865,6 +1885,7 @@ def resolve_match(
             # final round has none of it and is sampled as before.
             match_end_s=length,
             tail_s=max(0.0, (cand.vod.end_epoch - start - cal.shift_s) - length),
+            spares=watcher.spares,
         )
         ev = cand.evidence
         ev.frames_read = seen.frames_read
@@ -1874,6 +1895,7 @@ def resolve_match(
         ev.vod_not_this_match = seen.saw_nothing
         ev.vod_other_match = seen.other_valorant
         report.frames_read += seen.frames_read
+        report.frames_spare += seen.frames_spare
         # Hand the parsed frames on. Calibration wants a round countdown off
         # frames exactly like these, and paying twice to read one broadcast
         # was most of what made a scan slow.

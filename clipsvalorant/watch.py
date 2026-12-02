@@ -22,7 +22,13 @@ which on a real streamer is usually the first or second frame.
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import islice
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 # A round ends a beat after its final kill; the scoreboard then sits on screen
 # for several seconds. Five is comfortably inside that window even when the
@@ -131,6 +137,13 @@ class Watched:
 
     frames_read: int = 0
     frames_failed: int = 0
+    # Frames read by a reader running beside the one whose answer stopped us.
+    # Kept out of `frames_read` on purpose: that number is what `saw_nothing`,
+    # `showed_nothing` and `other_valorant` are counted against, so letting
+    # the width of the machine into it would make the verdict depend on how
+    # many cores were going. These frames are the price of reading several at
+    # once and they are reported as such, not folded in.
+    frames_spare: int = 0
     valorant_frames: int = 0
     timer_frames: int = 0
     names: set[str] = field(default_factory=set)
@@ -264,7 +277,7 @@ def watch(reader, frames, vod_id: str, vod_offset_s: float,
           my_name: str = "", *, limit: int = MAX_FRAMES,
           window: tuple[float, float] | None = None,
           exclude_name: str = "", match_end_s: float = 0.0,
-          tail_s: float = 0.0) -> Watched:
+          tail_s: float = 0.0, spares: "Sequence" = ()) -> Watched:
     """Look at a broadcast and report which lobby members appear in it.
 
     `vod_offset_s` is where the match starts inside the VOD: the match's start
@@ -287,6 +300,13 @@ def watch(reader, frames, vod_id: str, vod_offset_s: float,
 
     The other nine players carry no such circularity: nothing about this
     channel predicts their names appearing on it.
+
+    `spares` are further readers, each with its own engine and its own share
+    of the machine, and they are what makes this concurrent. A frame is the
+    slowest thing in a scan and there is almost never a second candidate to
+    read one for - 1.14 watched candidates per match that watches anything -
+    so the only concurrency available is inside these ten frames. Passing
+    none is the serial behaviour this had before, exactly.
     """
     if exclude_name:
         key = _normalise_key(exclude_name)
@@ -299,54 +319,127 @@ def watch(reader, frames, vod_id: str, vod_offset_s: float,
         seen.unavailable = "no lobby name long enough to search for"
         return seen
 
+    readers = [reader, *spares]
+
+    def fold(offset: float, path, read) -> bool:
+        """Account for one frame. True when the answer is in and we stop.
+
+        Called strictly in the order the frames were asked for, whatever
+        order they came back in, so that every rule below sees exactly the
+        sequence it would have seen reading one at a time.
+        """
+        if path is None:
+            seen.frames_failed += 1
+            # A VOD with no playlist at all will never produce a frame; do
+            # not spend the whole budget discovering that ten times over.
+            if seen.frames_failed >= 2 and seen.frames_read == 0:
+                return True
+        elif read is None:
+            seen.frames_failed += 1
+        else:
+            seen.frames_read += 1
+            seen.reads.append((offset, read))
+            if read.looks_like_valorant:
+                seen.valorant_frames += 1
+            if read.has_match_timer:
+                seen.timer_frames += 1
+            hits = read.names_present(names)
+            seen.names |= hits
+            if my_name and my_name in hits:
+                seen.me_seen = True
+            if seen.certain or seen.other_valorant:
+                # Both are answers, and the second one is the commoner
+                # by far: most candidates are the wrong person, and
+                # reading five more frames of somebody else's match
+                # cannot change that. Across one lobby of razor#d4c's
+                # that is the difference between ten frames per
+                # rejected candidate and five, on the single slowest
+                # thing a scan does.
+                return True
+            if seen.showed_nothing:
+                # Four frames and not one lobby name, nor Valorant on
+                # screen. Every broadcast that ever confirmed had
+                # given back a name by its second frame, so there is
+                # nothing here to keep paying for - and `saw_nothing`
+                # already calls this rejected at three.
+                return True
+        # The budget is frames attempted, not frames read, and it is the
+        # whole budget rather than one per group -- the anchors displace
+        # killfeed frames, they are never spent on top of them. A rejected
+        # candidate therefore costs exactly what it cost before, which is
+        # the case that decides whether a scan got slower.
+        return seen.frames_read + seen.frames_failed >= limit
+
+    def width_now() -> int:
+        """How many frames may be read at once without buying ones nobody needs.
+
+        The stopping rules are not a mystery. Two of them are counters, and
+        where those counters can next fire is arithmetic on what has already
+        been read - so reading no further ahead than that costs nothing at
+        all. This matters more than it sounds, because the rule it respects
+        is the one the common case hits: a broadcast showing neither a lobby
+        name nor Valorant stops dead at `NOTHING_BY`, four frames in, and a
+        fixed group of four would have three more in flight behind it every
+        single time. Most candidates are the wrong person, so that is most of
+        them.
+
+        `other_valorant` is arithmetic too, and it is the other common
+        rejection: a broadcast of somebody else's Valorant match, which stops
+        at five frames rather than running to ten. Each further frame adds
+        one to the frames read and at most one to the Valorant frames, so the
+        earliest it can fire is however many of each are still wanting,
+        whichever is the greater.
+
+        `certain` is deliberately not predicted. A frame that confirms could
+        be the very next one, and planning for that would mean never reading
+        two at once. It costs at most one group of spare frames, on the rare
+        candidate who turns out to be the right person - which is the one
+        case where spending a little to answer sooner is obviously worth it.
+        """
+        room = limit - (seen.frames_read + seen.frames_failed)
+        if not seen.names:
+            if not seen.valorant_frames:
+                room = min(room, NOTHING_BY - seen.frames_read)
+            room = min(room, max(ENOUGH_FRAMES - seen.frames_read,
+                                 ENOUGH_VALORANT - seen.valorant_frames))
+        return max(1, min(len(readers), room))
+
+    def read_group(group: list) -> list:
+        """OCR these frames at once, each on a reader of its own."""
+        if len(readers) == 1 or len(group) == 1:
+            return [(offset, path, reader.read(path) if path is not None else None)
+                    for offset, path in group]
+        with ThreadPoolExecutor(max_workers=len(group)) as pool:
+            jobs = [
+                None if path is None else pool.submit(readers[i].read, path)
+                for i, (_offset, path) in enumerate(group)
+            ]
+        out = []
+        for (offset, path), job in zip(group, jobs):
+            try:
+                got = None if job is None else job.result()
+            except Exception:  # a frame that will not read is not an error
+                got = None
+            out.append((offset, path, got))
+        return out
+
     def look(offsets: list[float]) -> bool:
         """Read these moments. True when the answer is in and we should stop."""
-        for offset, path in frames.iter_frames(vod_id, offsets):
-            if path is None:
-                seen.frames_failed += 1
-                # A VOD with no playlist at all will never produce a frame; do
-                # not spend the whole budget discovering that ten times over.
-                if seen.frames_failed >= 2 and seen.frames_read == 0:
+        stream = frames.iter_frames(vod_id, offsets)
+        while True:
+            group = list(islice(stream, width_now()))
+            if not group:
+                return False
+            done = read_group(group)
+            for i, (offset, path, read) in enumerate(done):
+                if fold(offset, path, read):
+                    # What the readers beside this one had already finished
+                    # by the time its answer arrived. Nothing is spent
+                    # fetching further: `iter_frames` is left unconsumed and
+                    # cancels what is still in flight.
+                    seen.frames_spare += sum(
+                        1 for _o, p, _r in done[i + 1:] if p is not None)
                     return True
-            else:
-                read = reader.read(path)
-                if read is None:
-                    seen.frames_failed += 1
-                else:
-                    seen.frames_read += 1
-                    seen.reads.append((offset, read))
-                    if read.looks_like_valorant:
-                        seen.valorant_frames += 1
-                    if read.has_match_timer:
-                        seen.timer_frames += 1
-                    hits = read.names_present(names)
-                    seen.names |= hits
-                    if my_name and my_name in hits:
-                        seen.me_seen = True
-                    if seen.certain or seen.other_valorant:
-                        # Both are answers, and the second one is the commoner
-                        # by far: most candidates are the wrong person, and
-                        # reading five more frames of somebody else's match
-                        # cannot change that. Across one lobby of razor#d4c's
-                        # that is the difference between ten frames per
-                        # rejected candidate and five, on the single slowest
-                        # thing a scan does.
-                        return True
-                    if seen.showed_nothing:
-                        # Four frames and not one lobby name, nor Valorant on
-                        # screen. Every broadcast that ever confirmed had
-                        # given back a name by its second frame, so there is
-                        # nothing here to keep paying for - and `saw_nothing`
-                        # already calls this rejected at three.
-                        return True
-            # The budget is frames attempted, not frames read, and it is the
-            # whole budget rather than one per group -- the anchors displace
-            # killfeed frames, they are never spent on top of them. A rejected
-            # candidate therefore costs exactly what it cost before, which is
-            # the case that decides whether a scan got slower.
-            if seen.frames_read + seen.frames_failed >= limit:
-                return True
-        return False
 
     killfeed = sample_offsets(kills, limit=limit, window=window)
     if look([vod_offset_s + at for at in killfeed[:KILLFEED_FIRST]]):

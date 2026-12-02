@@ -47,6 +47,43 @@ def budget() -> int:
     return max(1, os.cpu_count() or 1)
 
 
+# The most frames to read at once, whatever the machine. Two measurements
+# fence this in from either side and they meet at four.
+#
+# Throughput, on this twelve-core laptop over the same 48 cached frames
+# (`tools/ocr_parallel.py`, byte-identical output in every arm): one reader
+# with twelve threads 0.66 frames a second, two with six 1.01, **four with
+# three 1.15**, twelve with one 1.02. Past four the readers start competing
+# rather than sharing, and the model is small enough that the last thread was
+# never worth much anyway.
+#
+# Waste, from the other direction. `watch` stops the moment the answer is in,
+# and frames already in flight when it stops are frames nobody reads. Priced
+# over the 114 watched candidates on disk, as a flat group: two cost 1.6%
+# more frames, three 1.9%, four 3.5%, five 5.0%, ten 11.3%. Those are upper
+# bounds and `watch.width_now` spends most of them back by never reading
+# past the next point a decision could be taken, but they are the reason the
+# ceiling is here at all: a reader that cannot pay for itself in throughput
+# is still buying frames.
+MAX_READERS = 4
+
+
+def readers() -> tuple[int, int]:
+    """How many frames to read at once, and the threads to give each reader.
+
+    Halving is the shape, not a guess at it: the table above says the gain is
+    in having several readers rather than in any one of them being wide, and
+    two threads apiece is where a reader stops being obviously starved. The
+    important case is the small one. A host that says it has a single core -
+    the micro once `CLIPS_CPU` tells the truth, and a Fly Machine either way -
+    gets one reader with one thread, which is exactly what it did before any
+    of this existed, so there is nothing new to go wrong there.
+    """
+    have = budget()
+    workers = max(1, min(MAX_READERS, have // 2))
+    return workers, max(1, have // workers)
+
+
 def throttled() -> bool:
     """Is this host granting us less than it advertises?
 

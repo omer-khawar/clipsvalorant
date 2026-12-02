@@ -18,8 +18,8 @@ from pathlib import Path
 from clipsvalorant import vision
 from clipsvalorant.vision import FrameRead, TextBox, normalise, wanted_names
 from clipsvalorant.watch import (
-    CERTAIN_NAMES, KILLFEED_FIRST, MAX_FRAMES, NOTHING_BY, Watched, end_anchors,
-    sample_offsets, watch,
+    CERTAIN_NAMES, ENOUGH_FRAMES, KILLFEED_FIRST, MAX_FRAMES, NOTHING_BY,
+    Watched, end_anchors, sample_offsets, watch,
 )
 
 
@@ -736,3 +736,180 @@ def test_changing_the_engine_moves_the_version_on_the_notes():
     assert (vision.ENGINE, vision.OCR_SIDECAR_VERSION) == (
         {"use_angle_cls": False}, 2
     )
+
+
+# ------------------------------------------- reading several frames at once
+
+def _wide(on_screen: dict[int, list[str]], width: int, dead: tuple[int, ...] = ()):
+    """`width` readers over one scripted broadcast, recording who read what.
+
+    The same shape as `_driver`, with the readers told apart so a test can
+    see that the work really was shared out rather than quietly serialised.
+    """
+    asked: list[float] = []
+    used: list[int] = []
+
+    class _Frames:
+        def iter_frames(self, vod_id, offsets, ahead=4):
+            for offset in offsets:
+                asked.append(offset)
+                yield offset, (None if int(offset) in dead
+                               else Path(f"{int(offset)}.png"))
+
+    class _Reader:
+        available = True
+
+        def __init__(self, index: int):
+            self.index = index
+
+        def read(self, path):
+            used.append(self.index)
+            second = int(Path(path).stem)
+            return _frame(*[(name, 10.0, 300.0)
+                            for name in on_screen.get(second, ())])
+
+    readers = [_Reader(i) for i in range(width)]
+    return readers[0], tuple(readers[1:]), _Frames(), asked, used
+
+
+_FOUR = ("alpha", "bravo", "charlie", "delta")
+
+
+def _verdict(seen: Watched) -> tuple:
+    """Everything about a look that a verdict is allowed to depend on."""
+    return (seen.frames_read, seen.frames_failed, seen.valorant_frames,
+            seen.timer_frames, tuple(sorted(seen.names)), seen.me_seen,
+            tuple(offset for offset, _read in seen.reads))
+
+
+def test_reading_four_frames_at_once_reaches_the_verdict_one_at_a_time_did():
+    """The whole safety of this. Frames come back in whatever order the
+    readers finish them, and `fold` is what sees them - strictly in the order
+    they were asked for, so every counter, every rule and every name is the
+    sequence it would have been on one reader. The width of the machine must
+    not reach the verdict."""
+    names = wanted_names([(n, False) for n in _FOUR])
+    screen = {105: ["alpha"], 205: ["bravo"], 305: ["charlie"],
+              405: ["delta"], 505: ["alpha", "bravo"]}
+
+    one, _, frames, _, _ = _wide(screen, 1)
+    serial = watch(one, frames, "v1", 0.0, _KILLS, names, **_TAIL)
+
+    first, spares, frames, _, used = _wide(screen, 4)
+    wide = watch(first, frames, "v1", 0.0, _KILLS, names, spares=spares, **_TAIL)
+
+    assert _verdict(wide) == _verdict(serial)
+    assert wide.certain and serial.certain
+    assert len(set(used)) > 1, "every frame went through the same reader"
+
+
+def test_a_broadcast_showing_nothing_buys_no_frames_it_will_not_look_at():
+    """The case that decides whether concurrency is worth having, because it
+    is 56 of every 67 candidates. Such a broadcast stops at NOTHING_BY, four
+    frames in - so three readers running flat out behind it would fetch and
+    read three frames nobody ever looks at, on nearly every candidate in the
+    scan. `width_now` is what stops that: it reads no further ahead than the
+    next frame a decision could be taken on."""
+    names = wanted_names([(n, False) for n in _FOUR])
+    first, spares, frames, asked, _ = _wide({}, 4)
+    seen = watch(first, frames, "v1", 0.0, _KILLS, names, spares=spares, **_TAIL)
+
+    assert seen.frames_read == NOTHING_BY
+    assert seen.frames_spare == 0, "frames were read that nothing looked at"
+    assert len(asked) == NOTHING_BY, "frames were fetched that nothing read"
+
+
+def test_somebody_elses_valorant_match_buys_nothing_extra_either():
+    """The other common rejection, and the one that withdraws a wrong alias:
+    Valorant plainly on screen and not one of this lobby in it. It stops at
+    ENOUGH_FRAMES rather than at the budget, so the groups have to narrow as
+    they approach it."""
+    names = wanted_names([(n, False) for n in _FOUR])
+    everywhere = {int(rnd * 100 + 5): ["combat report"] for rnd in range(1, 11)}
+    first, spares, frames, asked, _ = _wide(everywhere, 4)
+    seen = watch(first, frames, "v1", 0.0, _KILLS, names, spares=spares, **_TAIL)
+
+    assert seen.other_valorant
+    assert seen.frames_read == ENOUGH_FRAMES
+    assert seen.frames_spare == 0, "frames were read past the answer"
+    assert len(asked) == ENOUGH_FRAMES, "frames were fetched past the answer"
+
+
+def test_a_broadcast_that_spends_the_whole_budget_spends_exactly_it():
+    """One name in hand rules out both of the counting rules, so this runs to
+    the end of the ten-frame budget - and the last group has to land on it
+    rather than straddle it."""
+    names = wanted_names([(n, False) for n in _FOUR])
+    first, spares, frames, asked, _ = _wide({105: ["alpha"]}, 4)
+    seen = watch(first, frames, "v1", 0.0, _KILLS, names, spares=spares, **_TAIL)
+
+    assert seen.names == {"alpha"} and not seen.certain
+    assert seen.frames_read == MAX_FRAMES
+    assert seen.frames_spare == 0
+    assert len(asked) == MAX_FRAMES
+
+
+def test_frames_read_beside_the_answer_are_counted_not_hidden():
+    """A confirmation can land on any frame, so `certain` is the one rule
+    `width_now` does not try to predict - planning for it would mean never
+    reading two at once. What it costs is the rest of the group, and that is
+    reported rather than folded into `frames_read`, which the verdict rules
+    are counted against."""
+    names = wanted_names([(n, False) for n in _FOUR])
+    first, spares, frames, _, _ = _wide({105: list(_FOUR)}, 4)
+    seen = watch(first, frames, "v1", 0.0, _KILLS, names, spares=spares, **_TAIL)
+
+    assert seen.certain
+    assert seen.frames_read == 1, "the budget the rules see grew with the machine"
+    assert seen.frames_spare == KILLFEED_FIRST - 1
+
+
+def test_one_reader_is_still_one_frame_at_a_time():
+    """A host that grants a single core - the deployed box, and a Fly Machine
+    either way - must carry none of this. No spare reader means no group, no
+    pool and no frame bought ahead."""
+    names = wanted_names([(n, False) for n in _FOUR])
+    first, spares, frames, asked, used = _wide({105: list(_FOUR)}, 1)
+    seen = watch(first, frames, "v1", 0.0, _KILLS, names, spares=spares, **_TAIL)
+
+    assert seen.certain
+    assert seen.frames_spare == 0
+    assert asked == [105.0] and used == [0]
+
+
+def test_the_width_of_the_machine_never_reaches_the_verdict():
+    """The five cases above are the ones worth naming; this is the claim.
+
+    Every rule in `fold` is a counter over frames in the order they were
+    asked for, so a wider machine must be unable to change any of them. Two
+    hundred scripted broadcasts - names appearing at random moments, Valorant
+    furniture at random moments, frames that will not fetch - read at every
+    width from one to four, and the verdict compared each time. A seed, not a
+    clock, so a failure here can be reproduced rather than retried."""
+    import random
+
+    names = wanted_names([(n, False) for n in _FOUR])
+    for seed in range(200):
+        rng = random.Random(seed)
+        screen: dict[int, list[str]] = {}
+        for rnd in range(1, 12):
+            second = rnd * 100 + 5
+            shown = [n for n in _FOUR if rng.random() < 0.2]
+            if rng.random() < 0.4:
+                shown.append("combat report")
+            if shown:
+                screen[second] = shown
+        screen[1125] = [n for n in _FOUR if rng.random() < 0.5]
+        dead = tuple(rnd * 100 + 5 for rnd in range(1, 12) if rng.random() < 0.15)
+
+        one, _, frames, asked_one, _ = _wide(screen, 1, dead)
+        serial = watch(one, frames, "v1", 0.0, _KILLS, names, **_TAIL)
+        for width in (2, 3, 4):
+            first, spares, frames, asked, _ = _wide(screen, width, dead)
+            wide = watch(first, frames, "v1", 0.0, _KILLS, names,
+                         spares=spares, **_TAIL)
+            assert _verdict(wide) == _verdict(serial), (seed, width)
+            assert asked[:len(asked_one)] == asked_one, (seed, width)
+            assert len(asked) - len(asked_one) == wide.frames_spare + sum(
+                1 for a in asked[len(asked_one):] if int(a) in dead
+            ), (seed, width)

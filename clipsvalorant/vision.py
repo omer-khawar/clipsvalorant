@@ -28,6 +28,7 @@ import importlib
 import json
 import os
 import re
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -189,8 +190,15 @@ def _session_options_home() -> "ModuleType | None":
     return None
 
 
+# Held while the name below is swapped out. Several readers are built at once
+# now, and the swap is a module global: two of them inside it together would
+# race to put the real class back, and the loser would leave rapidocr calling
+# a closure that no longer exists.
+_BUILDING = threading.Lock()
+
+
 @contextmanager
-def _threads_capped() -> "Iterator[None]":
+def _threads_capped(threads: int | None = None) -> "Iterator[None]":
     """Hold onnxruntime to the threads this host will actually grant.
 
     Left alone it takes the core count, which on a throttled or shared
@@ -207,7 +215,7 @@ def _threads_capped() -> "Iterator[None]":
     if home is None:
         yield
         return
-    want = cpu.budget()
+    want = cpu.budget() if threads is None else max(1, threads)
     real = home.SessionOptions
 
     def capped() -> object:
@@ -217,19 +225,29 @@ def _threads_capped() -> "Iterator[None]":
         opt.inter_op_num_threads = 1
         return opt
 
-    home.SessionOptions = capped
-    try:
-        yield
-    finally:
-        home.SessionOptions = real
+    with _BUILDING:
+        home.SessionOptions = capped
+        try:
+            yield
+        finally:
+            home.SessionOptions = real
 
 
 class Reader:
-    """Wraps the OCR engine, which is loaded once and is slow to start."""
+    """Wraps the OCR engine, which is loaded once and is slow to start.
 
-    def __init__(self) -> None:
+    One reader is one thread's worth of engine. Several of them run beside
+    each other during a `watch` - see `cpu.readers` for why four is the number
+    and `threads` the share of the machine each is given - and they are
+    deliberately not one engine shared between threads: a session several
+    threads enter at once is the oversubscription this project already pays
+    `cpu.budget` to avoid, wearing a different hat.
+    """
+
+    def __init__(self, *, threads: int | None = None) -> None:
         self._engine = None
         self._tried = False
+        self._threads = threads
         self._cache: dict[str, "FrameRead | None"] = {}
 
     @property
@@ -246,7 +264,7 @@ class Reader:
         except ImportError:
             return
         try:
-            with _threads_capped():
+            with _threads_capped(self._threads):
                 self._engine = RapidOCR(**ENGINE)
         except Exception:
             # The cap is an optimisation; the engine is the product. They used

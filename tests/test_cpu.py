@@ -302,3 +302,34 @@ def test_a_throttled_host_is_the_one_that_gets_the_override(monkeypatch):
     if (os.cpu_count() or 1) > 1:
         monkeypatch.setenv("CLIPS_CPU", "1")
         assert cpu.throttled()
+
+
+def test_a_host_granting_one_core_reads_one_frame_at_a_time(monkeypatch):
+    """The deployed box, and a Fly Machine either way.
+
+    Reading several frames at once is a laptop's win and a small host's
+    liability: four engines on an eighth of an OCPU is the oversubscription
+    this whole module exists to prevent, arriving by a different route. One
+    reader with one thread is what the program did before any of it existed,
+    so there is nothing new that can go wrong there.
+    """
+    monkeypatch.setenv("CLIPS_CPU", "1")
+    assert cpu.readers() == (1, 1)
+    monkeypatch.setenv("CLIPS_CPU", "2")
+    assert cpu.readers() == (1, 2), "two cores is not two readers' worth"
+
+
+def test_a_machine_with_cores_to_spare_divides_them_between_readers(monkeypatch):
+    """Measured on this twelve-core laptop over the same 48 cached frames,
+    byte-identical output in every arm: one reader with twelve threads 0.66
+    frames a second, two with six 1.01, four with three 1.15, twelve with one
+    1.02. The whole machine is handed out, and never to more readers than the
+    table says is worth it."""
+    monkeypatch.setenv("CLIPS_CPU", "12")
+    assert cpu.readers() == (4, 3)
+    monkeypatch.setenv("CLIPS_CPU", "4")
+    assert cpu.readers() == (2, 2)
+    monkeypatch.setenv("CLIPS_CPU", "64")
+    workers, threads = cpu.readers()
+    assert workers == cpu.MAX_READERS, "readers grew past what was measured"
+    assert workers * threads <= 64

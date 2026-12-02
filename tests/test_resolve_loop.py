@@ -264,6 +264,9 @@ class _Watcher:
         self.reader = _Reader()
         self.limit = 4
         self.ready = True
+        # A machine too small to read two frames at once, which is the shape
+        # the deployed box has and the one worth testing by default.
+        self.spares = ()
 
 
 def _vods_for(cands):
