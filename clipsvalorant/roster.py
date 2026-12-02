@@ -59,6 +59,20 @@ SWEEP_EVERY_S = 120
 # the table growing without bound.
 KEEP_LIVE_DAYS = 60
 
+# How often the loop above actually calls `prune`. It had no caller at all
+# until this was measured: 23,258 broadcast rows accumulated in the first
+# 18.5 hours of unbroken sweeping, which is about 30,000 a day and 1.8
+# million over the sixty days above - a few hundred megabytes on a box with
+# 952 MB and onnxruntime already resident, and `live_during`'s index queries
+# slowing down with it.
+#
+# Six hours rather than every sweep because `prune` filters `twitch_live` on
+# `last_seen_epoch`, and the indexes on that table are
+# `(started_epoch, last_seen_epoch)`, `started_epoch` and `channel_id` -
+# none of which that predicate can use. So the delete is a table scan, which
+# is fine twice a day and absurd every two minutes.
+PRUNE_EVERY_S = 6 * 3600
+
 # A sweep that lands later than this leaves a hole, and a hole is a stretch
 # where "no broadcast" and "we were not looking" cannot be told apart. Three
 # sweep periods, so one slow pass or one restart does not invalidate a
@@ -171,8 +185,23 @@ def sweep_once(client: TwitchClient, conn: sqlite3.Connection,
     return report
 
 
-def prune(conn: sqlite3.Connection, *, days: int = KEEP_LIVE_DAYS) -> int:
-    cutoff = int(time.time()) - days * 86400
+def prune(conn: sqlite3.Connection, *, days: int = KEEP_LIVE_DAYS,
+          now: int | None = None) -> int:
+    """Drop broadcasts and sweeps past the horizon. Returns rows deleted.
+
+    `now` is injectable because every other function here takes it and this
+    one did not, which is why it had no test: asked about synthetic epochs it
+    compared them against the real clock and deleted the entire table.
+
+    Pruning cannot shrink what the index vouches for. `covered_since` walks
+    the sweeps backwards from now and stops at the first gap, so it reports
+    the current unbroken run, and deleting rows from before the horizon
+    cannot shorten that run unless the run is older than the horizon itself.
+    If it ever were, the matches it used to cover would go back to being
+    asked about one channel at a time - slower, and never wrong.
+    """
+    now = int(time.time()) if now is None else now
+    cutoff = now - days * 86400
     cur = conn.execute("DELETE FROM shared.twitch_live WHERE last_seen_epoch < ?",
                        (cutoff,))
     gone = cur.rowcount or 0

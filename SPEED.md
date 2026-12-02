@@ -477,3 +477,86 @@ Settling a total scan time against this needs either many more arms than six
 or a recorded Twitch, and a recorded Twitch is not a scan. The honest
 instrument for this program is the one the codebase already chose: count the
 requests, and count which thread is waiting on them.
+
+---
+
+## 9. The roster, measured: section 5's question answered by half
+
+### 9a. The index is healthy, and my earlier alarm was wrong
+
+Checked 2026-12-02: **554 sweeps, 18.44 hours, zero gaps over five minutes,
+unbroken coverage of 18.44h over an 18.44h span.** Section 8's note that the
+index "reached back only to 03:27 UTC" and had "lost earlier history" was a
+misreading - it had *started* at 03:27, two and a bit hours before I looked,
+and the previous session's 70 sweeps over 139.6 minutes fits the same start.
+Nothing wipes it. `roster.prune` having no caller was real, and is section 9c.
+
+### 9b. Does the sweep see everyone? 88.7% in one pass, 99.3% accumulated
+
+`tools/roster_recall.py` on the box, against `/helix/streams?user_id=`, which
+takes a hundred ids and has no pagination in it, so a channel the category
+sweep dropped is counted rather than assumed. 23,233 known channels, 2,823 of
+them live on Valorant at that moment:
+
+| | found | missed | recall |
+|---|---:|---:|---:|
+| one category sweep | 2,503 | 320 | **88.7%** |
+| the accumulated roster | 2,802 | 21 | **99.3%** |
+
+The pagination worry in section 3b was real - a single pass drops one channel
+in nine - and the accumulation answers it, because a channel missed by one
+sweep is caught by the next. The negative is sound to 99.3%, not to 100%.
+
+### 9c. What the gate is worth, and what is still not measured
+
+One snapshot of the box's shared cache, copied per arm, so the arms are
+identical in every stored listing, bio and no-archive note. The only
+difference is whether the roster rows are present: the blind arm has
+`twitch_live` and `twitch_sweep` emptied, which makes `covered_since` find
+nothing and `live_during_if_covered` return `None`, so every near-miss falls
+back to asking Twitch exactly as it does today. `kinetic#ysh`, the only
+account to hand that had played inside the coverage, 8 matches, 80 players:
+
+| | blind | gated | |
+|---|---:|---:|---|
+| Twitch requests | 370.7 | 204.0 | **45.0% fewer** |
+| name candidates | 277 | 84 | **69.7% fewer** |
+| broadcast listings | 234 | 73 | **68.8% fewer** |
+| VOD frames read | 10 | 10 | unchanged |
+| confirmed, likely | 0, 0 | 0, 0 | unchanged |
+
+Three runs an arm; the two fully-covered gated runs are identical to the
+integer (204 requests, 84 candidates, 73 listings), as are all three blind
+ones. A third gated run came out partial at 224 candidates, which is the
+measurement's own artefact rather than the code's: the snapshot's last sweep
+is frozen while the one-day window advances, so by then some matches had been
+played after the snapshot stopped and were correctly treated as uncovered.
+
+**29 listings a match became 9.** That is section 2's 75% of the bill, and it
+is the first direct measurement of it.
+
+**What is not measured is the recall cost.** Eight matches found nothing on
+either side - at the nine-per-hundred rate of section 8 that is expected, not
+reassuring - so this shows the gate is cheaper without showing it is as good.
+Section 5's real question stands and needs a scan that finds something inside
+the coverage window. The two halves to put together are these: a single
+sweep misses one live channel in nine, and `MIN_PREFIX_LEN` exists because
+every extra candidate used to cost a listing.
+
+### 9d. `prune` had no caller
+
+It was written with the table and never called from anywhere, so
+`twitch_live` grew without bound: **23,258 rows in the first 18.5 hours**,
+about 30,000 a day, 1.8 million over the sixty days `KEEP_LIVE_DAYS` allows,
+a few hundred megabytes on a box with 952 MB and onnxruntime resident.
+
+Now called from the roster loop on the first pass and every six hours, not
+every sweep: `prune` filters on `last_seen_epoch` and the table is indexed on
+`(started_epoch, last_seen_epoch)`, `started_epoch` and `channel_id`, none of
+which that predicate can use, so the delete is a table scan.
+
+It also took no `now`, alone among the functions in that module, which is
+why it had no test - asked about synthetic epochs it compared them with the
+real clock and deleted everything. It takes one now, and the soundness
+contract is pinned: pruning cannot shrink what `covered_since` vouches for,
+because that walks backwards from now to the first gap.

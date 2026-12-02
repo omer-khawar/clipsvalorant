@@ -671,11 +671,24 @@ def roster(
                 typer.secho("Could not find the VALORANT category.",
                             fg=typer.colors.RED, err=True)
                 raise typer.Exit(1)
+            # Pruned on the first pass and then on a timer. `prune` existed
+            # from the start and nothing ever called it, so the table grew
+            # without bound - see PRUNE_EVERY_S for the measurement and for
+            # why this is not done every sweep.
+            pruned_at: float | None = None
             while True:
                 began = _dt.datetime.now(_dt.timezone.utc)
                 report = roster_mod.sweep_once(client, conn, game_id)
                 typer.echo(f"[{began.strftime('%Y-%m-%d %H:%M:%S')}Z] "
                            f"{report.summary()}")
+                if (pruned_at is None
+                        or time.monotonic() - pruned_at >= roster_mod.PRUNE_EVERY_S):
+                    gone = roster_mod.prune(conn)
+                    pruned_at = time.monotonic()
+                    if gone:
+                        typer.echo(
+                            f"  dropped {gone} broadcast(s) older than "
+                            f"{roster_mod.KEEP_LIVE_DAYS} days")
                 if once:
                     return
                 time.sleep(max(5.0, gap - report.seconds))

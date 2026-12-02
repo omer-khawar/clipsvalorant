@@ -994,3 +994,72 @@ def test_an_exact_name_match_is_listed_whether_the_roster_saw_it_or_not():
 
     hits = [{"id": "a", "broadcaster_login": "curry", "display_name": "curry"}]
     assert channels_worth_listing("Curry", hits, live=set()) == ["a"]
+
+
+def test_old_broadcasts_are_dropped_and_recent_ones_are_not():
+    """`prune` was written with the table and never called by anything.
+
+    Measured on the box once the sweep had run unbroken for 18.5 hours:
+    23,258 broadcast rows, about 30,000 a day, which over the sixty days
+    `KEEP_LIVE_DAYS` allows is 1.8 million rows and a few hundred megabytes
+    on a machine with 952 MB and onnxruntime already in it.
+    """
+    from clipsvalorant import roster
+
+    now = 100 * 86400
+    with _fresh_db() as conn:
+        _was_live(conn, "ancient", now - 90 * 86400, now - 90 * 86400 + 600)
+        _was_live(conn, "recent", now - 2 * 86400, now - 2 * 86400 + 600)
+        _sweeping(conn, since=now - 90 * 86400, until=now - 90 * 86400 + 600)
+        _sweeping(conn, since=now - 600, until=now)
+        conn.commit()
+
+        gone = roster.prune(conn, days=60, now=now)
+
+        left = {r[0] for r in conn.execute("SELECT channel_id FROM twitch_live")}
+        assert gone == 1
+        assert left == {"recent"}, "prune took the wrong broadcasts"
+        oldest = conn.execute("SELECT MIN(at_epoch) FROM twitch_sweep").fetchone()[0]
+        assert oldest >= now - 600, "a sweep older than the horizon survived"
+
+
+def test_pruning_cannot_shrink_what_the_roster_vouches_for():
+    """The one way pruning could manufacture a false negative, pinned.
+
+    `covered_since` walks the sweeps backwards from now and stops at the
+    first gap, so what it returns is the start of the current unbroken run.
+    Deleting rows from before the horizon therefore cannot shorten that run
+    unless the run is itself older than the horizon - but if it ever did,
+    every near-miss in the matches it used to cover would start being asked
+    about again, which is slower and never wrong. Getting this backwards is
+    what would be unsafe, so the direction is asserted rather than assumed.
+    """
+    from clipsvalorant import roster
+
+    now = 100 * 86400
+    with _fresh_db() as conn:
+        # Two runs: one long past the horizon, one covering the last hour.
+        _sweeping(conn, since=now - 90 * 86400, until=now - 90 * 86400 + 6000)
+        _sweeping(conn, since=now - 3600, until=now)
+        conn.commit()
+        before = roster.covered_since(conn, now=now)
+
+        roster.prune(conn, days=60, now=now)
+
+        after = roster.covered_since(conn, now=now)
+        assert before == after == now - 3600
+        # And a match inside the surviving run is still answerable locally.
+        assert roster.live_during_if_covered(
+            conn, now - 1800, now - 1700, now=now) == set()
+
+
+def test_the_roster_loop_prunes_on_a_timer_not_every_sweep():
+    """`prune` filters `twitch_live` on `last_seen_epoch`, and that table is
+    indexed on `(started_epoch, last_seen_epoch)`, `started_epoch` and
+    `channel_id` - none of which that predicate can use. So the delete is a
+    table scan: fine twice a day, absurd every two minutes."""
+    from clipsvalorant import roster
+
+    assert roster.PRUNE_EVERY_S >= 3600
+    assert roster.PRUNE_EVERY_S < roster.KEEP_LIVE_DAYS * 86400
+    assert roster.PRUNE_EVERY_S > roster.SWEEP_EVERY_S
