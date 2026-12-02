@@ -120,16 +120,43 @@ OCR_CACHE_MAX = 512
 # Frames remembered between runs, as a small JSON file beside each cached
 # frame. Reading a frame costs about a second and a quarter of CPU, and it is
 # the one cost in a scan that nothing hides: it does not overlap with the
-# network, it does not thread (onnxruntime already uses every core), and no
-# engine setting makes it cheaper - larger recognition batches measured
-# *slower*, because every crop in a batch is padded to the widest one.
+# network, and it does not thread (onnxruntime already uses every core).
+# Settings buy a little - turning the angle classifier off is 10.7%, see
+# ENGINE below - and not much: larger recognition batches measured *slower*,
+# because rapidocr already sorts the crops by aspect ratio before it batches
+# them, so a wider batch only pads more.
 #
 # What is left is not reading the same frame twice. The frames themselves are
 # already kept on disk so that a re-run downloads nothing; this keeps what we
 # read off them too, which is what a sweep over the same fortnight spends
 # nearly all its time rediscovering. The text of a given frame never changes,
 # so this cannot alter a verdict - only how long it takes to reach it.
-OCR_SIDECAR_VERSION = 1
+# Bumped to 2 when the angle classifier was turned off below: a note written
+# by an engine with different settings is a different engine's answer, and the
+# whole point of the number is that such a note is re-read rather than served
+# forever. It costs little to raise - a repeat scan of a known account
+# resolves no matches and so reads no frames at all, so what this invalidates
+# is development runs and the occasional retried match.
+OCR_SIDECAR_VERSION = 2
+
+# How the engine is built. rapidocr's defaults are tuned for photographs of
+# Chinese signage; this reads a game's own interface, and one of them is
+# simply wrong for that.
+#
+# The angle classifier decides, per detected box, whether the text in it is
+# upside down. Valorant never paints upside-down text and neither does an
+# overlay, so every flip it makes is a box it got right being turned into one
+# it got wrong. Measured over 150 cached frames (`tools/ocr_arms.py`): 1.355s
+# a frame with it and 1.210s without, and of the name-sized strings the two
+# disagree on, the ones only the classifier finds read `ueydnso`, `unehsiuu`,
+# `xdwedu` - text that has been through a mirror. Fifteen such strings lost,
+# fourteen gained, on 9% of frames.
+#
+# What is deliberately *not* here is `det_limit_side_len`. Capping what the
+# detector sees looks like the same kind of free win - it is 21% faster - and
+# it is not free: the same 150 frames lost 924 name-sized strings, including
+# `switchplayer`, which is one of the words `looks_like_valorant` gates on.
+ENGINE = {"use_angle_cls": False}
 
 
 # Where rapidocr looks up `SessionOptions` when it builds a session, in the
@@ -220,7 +247,7 @@ class Reader:
             return
         try:
             with _threads_capped():
-                self._engine = RapidOCR()
+                self._engine = RapidOCR(**ENGINE)
         except Exception:
             # The cap is an optimisation; the engine is the product. They used
             # to share this `except`, so one AttributeError from the patch
@@ -228,9 +255,16 @@ class Reader:
             # candidate stuck at "likely", confirmation impossible. Whatever
             # goes wrong with the threads, build the engine anyway.
             try:
-                self._engine = RapidOCR()
+                self._engine = RapidOCR(**ENGINE)
             except Exception:
-                self._engine = None
+                # And whatever goes wrong with `ENGINE`. A keyword this
+                # version of rapidocr has never heard of is a slower scan at
+                # worst; the same mistake left unguarded is no OCR at all,
+                # which is the one outcome that changes verdicts.
+                try:
+                    self._engine = RapidOCR()
+                except Exception:
+                    self._engine = None
 
     def read(self, path: Path) -> FrameRead | None:
         self._load()

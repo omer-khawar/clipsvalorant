@@ -600,9 +600,10 @@ def _png(tmp_path, name="f.png"):
 
 def test_a_frame_read_once_is_not_read_again_by_a_later_run(tmp_path):
     """The reason this exists. OCR is about a second and a quarter of CPU per
-    frame, it does not thread and no engine setting makes it cheaper, so the
-    only saving left is not doing it twice - which is most of what a sweep
-    over the same fortnight was spending its time on."""
+    frame, it does not thread, and the settings worth changing are worth about
+    a tenth of it, so the only real saving left is not doing it twice - which
+    is most of what a sweep over the same fortnight was spending its time
+    on."""
     frame = _png(tmp_path)
     first = _CountingReader()
     assert first.read(frame) is not None
@@ -678,3 +679,60 @@ def test_a_read_still_works_where_nothing_can_be_written(tmp_path, monkeypatch):
     r = _CountingReader()
     assert r.read(frame) is not None
     assert r.runs == 1
+
+
+# ---------------------------------------------------- how the engine is built
+
+class _FakeRapid:
+    """Stands in for rapidocr, which is an optional dependency."""
+
+    def __init__(self, seen: list, refuse_kwargs: bool = False):
+        self.seen = seen
+        self.refuse = refuse_kwargs
+
+    def __call__(self, **kwargs):
+        if self.refuse and kwargs:
+            raise TypeError("__init__() got an unexpected keyword argument")
+        self.seen.append(kwargs)
+        return object()
+
+
+def _fake_rapidocr(monkeypatch, seen, *, refuse_kwargs=False):
+    import sys
+    import types
+    mod = types.ModuleType("rapidocr_onnxruntime")
+    mod.RapidOCR = _FakeRapid(seen, refuse_kwargs)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", mod)
+
+
+def test_the_angle_classifier_is_off_because_no_screen_is_upside_down(monkeypatch):
+    """It decides whether each box of text is the right way up, and Valorant
+    never paints any of it upside down - so every flip it makes turns a box
+    that was read correctly into one that was not. Measured over 150 cached
+    frames it costs 0.145s a frame and the strings only it finds read
+    `ueydnso`, `unehsiuu`, `xdwedu`."""
+    seen: list = []
+    _fake_rapidocr(monkeypatch, seen)
+    assert vision.Reader().available
+    assert seen == [{"use_angle_cls": False}]
+
+
+def test_a_keyword_this_rapidocr_rejects_still_leaves_an_engine(monkeypatch):
+    """The settings are an optimisation; the engine is the product. A version
+    that has never heard of one of these keywords must cost a slower scan, not
+    the whole of Layer 5 - which is what happened once before, when a patched
+    class name left the deployed Machine answering every candidate "likely"
+    with no error anywhere."""
+    seen: list = []
+    _fake_rapidocr(monkeypatch, seen, refuse_kwargs=True)
+    assert vision.Reader().available, "a rejected keyword cost us the engine"
+    assert seen == [{}]
+
+
+def test_changing_the_engine_moves_the_version_on_the_notes():
+    """A note on disk is one engine's answer. Serving it to another is the
+    stale-cache bug the version exists to prevent, so the two are pinned
+    together here: whoever edits ENGINE has to come past this."""
+    assert (vision.ENGINE, vision.OCR_SIDECAR_VERSION) == (
+        {"use_angle_cls": False}, 2
+    )
