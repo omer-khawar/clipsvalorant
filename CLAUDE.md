@@ -221,6 +221,18 @@ the 1/8 OCPU box. Before concluding that something got slower, check which machi
 two numbers came from. Two separate wrong diagnoses in this repository's history were
 really just this.
 
+**A scan reads 2.16 frames a match, and that is the number to budget with.** Counted
+over the 473 matches and 16,986 encounters in the nineteen databases in `data/`, not
+estimated: 1,024 frames, 114 of which were watched candidates at 8.98 frames each, and
+95 of those 114 spent the whole ten-frame budget. So the frames arrive in runs of ten
+inside a single candidate, 1.14 watched candidates to a match that watches anything and
+only one match in 4.3 watches at all. Two consequences worth having in hand before
+optimising. A hundred-match scan is about 216 frames, which at the measured per-frame
+cost is 261s on a twelve-core laptop and about 25 minutes on the micro -- the micro
+cannot meet the five-minute budget whatever is done to the request count. And there is
+almost never a second candidate to read beside the first, so concurrency has to come
+from inside one candidate's ten frames or not at all.
+
 ## Conventions
 
 Match the house style; it is deliberate and consistent.
