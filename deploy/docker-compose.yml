@@ -37,6 +37,34 @@ services:
     expose:
       - "8080"
 
+  # Who is live on Valorant, written down as it happens.
+  #
+  # Twitch answers "who is broadcasting?" only for right now, so a scan asking
+  # about a match from last week has to buy a broadcast listing per candidate
+  # channel - 2,678 of a hundred-match scan's 3,837 requests, which at 800
+  # points a minute is most of the five minutes. This records the answer
+  # instead, continuously, for 29 requests every two minutes.
+  #
+  # Its own container rather than a thread inside the app, because the thing
+  # that must not happen is a sweep taking the app down with it, and because
+  # it has to keep running while a deploy restarts the app. Same image, same
+  # volume, same shared Twitch database - SQLite serialises the two writers
+  # and a sweep that loses the race is simply a sweep that did not happen.
+  roster:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_PATH: /data/clipsvalorant.db
+      CLIPS_CPU: "1"
+    volumes:
+      - app_data:/data
+    command: ["python", "-m", "clipsvalorant", "roster"]
+    depends_on:
+      - app
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
