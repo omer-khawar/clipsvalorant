@@ -273,3 +273,110 @@ than by a flag, and the segment prefetch width.
 
 **Phase 5 — prove it on the box.** A hundred matches, cold, end to end, on the
 deployed host. That is the only run that answers the question that was asked.
+
+---
+
+## 8. Phase 0 taken: four cold scans, and what they overturn
+
+Measured 2026-12-02 on the twelve-core laptop, through `tools/cold_scan.py`,
+which drives `web.run_search` exactly as the page does and times the shipped
+code from the inside. Each account got a database of its own so the name was
+genuinely never-seen, beside the shared `twitch.db` and the shared frame cache
+a real box would already have warm. The raw per-match output is in
+`data/measurements/` and is gitignored, because it names real Riot IDs.
+
+| account | matches | wall | ingest | resolve | Twitch calls | found |
+|---|---:|---:|---:|---:|---:|---|
+| `Flamezz#UMU` | 100 | 397.4s | 55.4s | 342.0s | 3,646 | 9 confirmed, 3 likely |
+| `artifact#natty` | 100 | 387.4s | 82.7s | 304.7s | 4,252 | - |
+| `nurahh#SLY` | 30 | 127.1s | 40.0s | 87.1s | 1,216 | - |
+| `razL#bibi` | 30 | 98.3s | 29.3s | 69.0s | 904 | - |
+
+**The scan has not got slower; it got a quarter faster.** OPEN.md section 4's
+comparable run - `aliii#2008`, 96 matches, cold account database, this same
+laptop, 2026-11-22 - was **531.0s**. Two accounts of a hundred matches now
+land at 387-397s. Different accounts and different network weather, so the
+25% is not a controlled figure, but the direction is not in doubt, and
+`Flamezz` found nine confirmations where `aliii` found one.
+
+**Section 1's two budgets were both priced wrong, in opposite directions.**
+
+*The Twitch bucket is a ceiling being approached, not the wall.* It predicted
+263s of unavoidable bucket before a frame is read. Measured, `artifact` needed
+`800 + 3,452/13.3 = 259.5s` of budget inside a 304.7s resolve - so the
+arithmetic was right - but **no scan slept on the bucket once**, there were no
+429s, and `lookup_listings` on the main thread cost **1.0s for 60 calls**
+because `_warm_next` had already bought them on the warmer thread. The
+listings are already off the critical path. The bucket will bind the moment
+anything threads harder, and it does not bind today.
+
+*The CPU leg was overestimated by two and a half times.* Section 1 put a
+hundred matches at ~120 frames and 240s of OCR. Measured: 122-210 OCR reads a
+scan, and OCR's share of the wall is **79.5s, 20% of the scan**. A projection
+of `216 frames x 1.210s / 1.33 = 197s` was circulated in conversation as if it
+were a scan time, 103s under budget. It was a projection of one component, and
+the component it projected is a fifth of the whole.
+
+### Where the seconds really go
+
+Per-thread attribution on `razL#bibi` (69.0s resolve). The scan waits for the
+main thread and never waits for the warmer or the vodder, so only the first
+block is the critical path:
+
+| main thread | calls | seconds | share of resolve |
+|---|---:|---:|---:|
+| `clip_derived_candidates` - Layer 4's clip window | 30 | 30.6 | 44% |
+| `watch` - the frame reading | 4 | 27.5 | 40% |
+| `prefetch_playlists` | 60 | 5.8 | 8% |
+| `Lookups.bios` | 64 | 3.2 | 5% |
+| `gather_evidence` | 822 | 0.4 | 1% |
+| **every SQLite write** | 3,082 | **0.0** | **0%** |
+
+| never waited on | calls | seconds |
+|---|---:|---:|
+| `twitch.*` on the lookup pools | 742 | 79.3 |
+| `ffmpeg` frame fetches | 40 | 51.2 |
+| OCR on the spare readers | 25 | 34.1 |
+| `Lookups.warm` on the warmer | 29 | 14.6 |
+| yt-dlp on the vodder | 3 | 6.8 |
+
+**So the critical path is two stages, and the writes are free.** The single
+writer that makes this program serial costs nothing at all - 3,082 writes in
+0.0s - which removes the reason the resolve loop was thought hard to
+parallelise.
+
+**Layer 4's clip window is the larger half, and CLAUDE.md records its bio half
+has produced zero of the 16,923 encounters on disk.** It is five `/helix/clips`
+requests a match at about a second, on the main thread, for every match, and
+nothing about fetching it needs the database. `_warm_next` warms the searches
+and the listings a match ahead and does not warm this.
+
+### What this makes the next move
+
+1. **Warm the clip window a match ahead.** A memoised `Lookups.clips(start,
+   end)` called from `Lookups.warm`, in the idiom already there for searches
+   and listings. Worth ~27s of a 69s resolve, touches no database, and cannot
+   change a verdict because it is the same pool fetched earlier. This is the
+   cheapest large win left and it was going to be spent on a refactor instead.
+2. **Then re-measure before overlapping matches.** Frame reading is the other
+   40%, and overlapping it across matches is now known to be affordable - the
+   writes are free - but it is worth far less than it looked once Layer 4 is
+   off the path, and the bucket is 45s above the floor on `artifact`.
+3. **113 of 323 ffmpeg fetches produced a frame nobody read.** `watch.look`
+   calls `iter_frames` with the default `ahead=4` while `width_now` has
+   already proved the group can only be one. It costs no wall clock here -
+   `iter_frames` shuts its pool down with `wait=False`, so the scan never
+   waits for them - but it is the full 122s of CPU on an eighth of an OCPU.
+   A fix for the box, not for the laptop.
+
+### Two things about the box, found while measuring and not yet explained
+
+- The docker stack was **down** and `clipsvalorant.service` recreated it
+  (networks "Creating", not a restart) at 05:45 UTC on 2026-12-02. The hourly
+  keepalive timer looks like what revived it.
+- The roster index reached back only to 03:27 UTC - 82 sweeps, 9,408 channels.
+  Nothing prunes it: `roster.prune` has **no caller anywhere in the
+  repository**. So earlier history was lost rather than expired, and section
+  5's recall measurement - does a confirmed channel turn up in a sweep - still
+  cannot be taken. That measurement gates section 3b, which is the only thing
+  that removes the listings.
