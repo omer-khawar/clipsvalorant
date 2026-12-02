@@ -418,3 +418,62 @@ So: **a real and measured reduction in main-thread work and in requests on the
 critical path, not yet a demonstrated reduction in scan time.** Settling the
 second needs more arms than this, and frame-reading variance is what has to be
 controlled for - which is the next thing on the list anyway.
+
+### 8b. Controlling for the frames worked, and found a larger nuisance behind them
+
+Six arms, `topful#thv`, 30 matches, alternating base/warm three times, each
+arm with its own cold account database and its own cold `twitch.db` - so the
+Twitch funnel, which is the half this change touches, is cold every time -
+and each starting from an identical copy of a pre-warmed frame cache. **These
+are scan times with frames warm and cannot be read as cold-scan numbers**;
+CLAUDE.md's rule about an empty cache stands for any claim about frame cost.
+Holding the frames still was the point: over the four cold arms in 8a,
+`stage_watch@main` swung 41.2s to 56.4s on what turned out to be the same 152
+frames.
+
+**The control held.** `stage_watch@main` across all six arms: 0.3s to 0.4s, a
+spread of 0.1s against 15.2s before.
+
+**And the wall clock still did not settle, for a different reason.** Resolve
+came out bimodal - 32.7s, 91.5s, 32.1s for base and 28.1s, 87.5s, 88.1s for
+warm - with no relation to the arm. There were no rate-limit pauses in any
+run. What moved was Twitch itself:
+
+| arm | pool calls | per call | `tw@main` calls | `tw@main` | `clips@main` |
+|---|---:|---:|---:|---:|---:|
+| base 1 | 1019 | 0.107s | 111 | 18.9s | 17.4s |
+| base 2 | 1017 | 0.571s | 111 | 77.9s | 76.0s |
+| base 3 | 1019 | 0.108s | 111 | 18.3s | 16.8s |
+| warm 1 | 1089 | 0.109s | 44 | 4.8s | 6.9s |
+| warm 2 | 1122 | 0.873s | 44 | 4.8s | 6.5s |
+| warm 3 | 1118 | 0.723s | 44 | 4.8s | 5.6s |
+
+In three of the six runs a Helix call took five to eight times longer, and it
+hit base once and warm twice. **Twitch's own latency moves a scan further than
+the frame cache does, which is further than the code does.** OPEN.md section 6
+said network weather moves these buckets further than the code; this puts a
+number on it - 0.107s to 0.873s a call, within twenty minutes, on one network.
+
+### What that leaves as the actual result
+
+Not a wall-clock figure. Three things that repeated exactly, which is what is
+worth having:
+
+- **Main-thread Twitch requests: 111 to 44, in every run of each arm.** Not an
+  average - the same integer three times on each side.
+- **Total requests unchanged: 1,130 against 1,133.** The calls moved off the
+  critical path rather than being bought twice, which matters because the
+  bucket has about 45s of slack above the floor on a hundred matches.
+- **The main thread stopped being exposed to Twitch's latency.** The baseline's
+  main-thread Twitch time ranged 18.3s to 77.9s with the weather. The warm
+  arm was 4.8s in all three runs, the two slow ones included.
+
+So the paired saving is about 14s per 30 matches when Twitch is quick and
+about 73s when it is slow - roughly 47s and 240s per hundred. The point of
+the change is not the mean, it is that **the main thread no longer pays when
+Twitch is having a bad minute**, and a bad minute is a third of the runs here.
+
+Settling a total scan time against this needs either many more arms than six
+or a recorded Twitch, and a recorded Twitch is not a scan. The honest
+instrument for this program is the one the codebase already chose: count the
+requests, and count which thread is waiting on them.

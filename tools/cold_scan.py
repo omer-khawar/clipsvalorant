@@ -41,6 +41,8 @@ def _where() -> str:
         return "warmer"
     if name.startswith("vods"):
         return "vodder"
+    if name.startswith("clips"):
+        return "clipper"
     if name.startswith("ingest-rest"):
         return "ingest-rest"
     if name == "MainThread":
