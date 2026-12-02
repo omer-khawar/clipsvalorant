@@ -22,9 +22,11 @@ from clipsvalorant.resolve import (
     Evidence,
     ResolveReport,
     _fresh_bios,
+    LISTING_CEILING,
     _no_archive_before,
     _prefetch_videos,
     _prefix_related,
+    _stored_listings,
     _remember_channel,
     _same_id,
     _tags_in,
@@ -356,6 +358,18 @@ def test_a_channel_from_the_clip_pool_needs_five_characters_to_be_tied_to_a_play
 # --- the channels that have no broadcasts at all ------------------------
 
 
+def _asked_at(conn, epoch: int) -> None:
+    """Rewind when every listing note says it was taken.
+
+    Two tables record that now. `twitch_no_archive` holds the empty answer
+    and `twitch_listing` holds the whole listing, and both rest on the same
+    comparison against the match rather than against a clock, so a test that
+    rolled back only one of them would be asserting about half the cache.
+    """
+    conn.execute("UPDATE twitch_no_archive SET asked_at_epoch = ?", (epoch,))
+    conn.execute("UPDATE twitch_listing SET listed_at_epoch = ?", (epoch,))
+
+
 def _listings(answers: dict):
     """A client whose listing for each channel is given, and a log of the asking.
 
@@ -396,7 +410,9 @@ def test_a_channel_with_no_archive_is_not_asked_about_again():
         out = _prefetch_videos(client, {"c1"}, report, conn, 1000)
     assert asked == ["c1"]
     assert out["c1"] == [] and not isinstance(out["c1"], str)
-    assert (report.listings_read, report.listings_known) == (1, 1)
+    # Answered the second time by the whole-listing note rather than by the
+    # empty-archive one, which is the general form of the same argument.
+    assert (report.listings_read, report.listings_stored) == (1, 1)
 
 
 def test_a_channel_asked_about_before_the_match_ended_is_asked_again():
@@ -411,7 +427,7 @@ def test_a_channel_asked_about_before_the_match_ended_is_asked_again():
     client, asked = _listings({"c1": []})
     with _fresh_db() as conn:
         _prefetch_videos(client, {"c1"}, ResolveReport(), conn, 0)
-        conn.execute("UPDATE twitch_no_archive SET asked_at_epoch = 500")
+        _asked_at(conn, 500)
         assert _no_archive_before(conn, ["c1"], 1000) == set()
         _prefetch_videos(client, {"c1"}, ResolveReport(), conn, 1000)
     assert asked == ["c1", "c1"]
@@ -423,7 +439,7 @@ def test_a_broadcast_that_turns_up_later_removes_the_note():
         empty, _ = _listings({"c1": []})
         _prefetch_videos(empty, {"c1"}, ResolveReport(), conn, 1000)
         assert conn.execute("SELECT COUNT(*) FROM twitch_no_archive").fetchone()[0] == 1
-        conn.execute("UPDATE twitch_no_archive SET asked_at_epoch = 0")
+        _asked_at(conn, 0)
         streaming, _ = _listings({"c1": [_vod(0, 3600)]})
         _prefetch_videos(streaming, {"c1"}, ResolveReport(), conn, 1000)
         assert conn.execute("SELECT COUNT(*) FROM twitch_no_archive").fetchone()[0] == 0
@@ -775,3 +791,89 @@ def test_a_rejection_we_actually_learned_is_still_written_down():
         assert conn.execute(
             "SELECT verdict FROM encounter"
         ).fetchone()["verdict"] == "rejected"
+
+
+# --- the stored listing, which is what buys the five minutes -------------
+
+
+def _vod_on(channel: str, vid: str, created: int, duration: int) -> Vod:
+    return Vod(id=vid, channel_id=channel, stream_id=None, title="", created_at="",
+               created_epoch=created, duration_s=duration, url="")
+
+
+def test_a_stored_listing_is_handed_back_without_a_request():
+    """The listing is the request this program makes most and never reused.
+
+    `twitch_no_archive` wrote down the empty answer and `twitch_vod` wrote
+    down the broadcasts, but nothing wrote down *when* the listing was taken,
+    so a channel that has an archive was re-listed on every scan that saw it:
+    3,243 of a hundred-match scan's 4,336 Twitch requests, with no batch form
+    of the question to fall back on. Holding the listing is the only way to
+    stop paying for it.
+    """
+    client, asked = _listings({"c1": [_vod_on("c1", "v1", 0, 3600)]})
+    report = ResolveReport()
+    with _fresh_db() as conn:
+        first = _prefetch_videos(client, {"c1"}, report, conn, 1000)
+        again = _prefetch_videos(client, {"c1"}, report, conn, 1000)
+    assert asked == ["c1"]
+    assert [v.id for v in again["c1"]] == [v.id for v in first["c1"]] == ["v1"]
+    assert (report.listings_read, report.listings_stored) == (1, 1)
+
+
+def test_a_listing_taken_before_the_match_ended_is_asked_for_again():
+    """The same comparison the empty answer rests on, applied to the whole thing.
+
+    A listing is a complete answer only about matches that had already
+    finished when it was read - a broadcast that began afterwards can cover a
+    later match and will not be in it. Comparing against a clock instead
+    would hand back a listing that is simply missing the broadcast we are
+    looking for, and a missing broadcast reads exactly like a player who was
+    not streaming.
+    """
+    client, asked = _listings({"c1": [_vod_on("c1", "v1", 0, 3600)]})
+    with _fresh_db() as conn:
+        _prefetch_videos(client, {"c1"}, ResolveReport(), conn, 1000)
+        _asked_at(conn, 500)
+        assert _stored_listings(conn, ["c1"], 1000) == {}
+        _prefetch_videos(client, {"c1"}, ResolveReport(), conn, 1000)
+    assert asked == ["c1", "c1"]
+
+
+def test_a_broadcast_that_has_been_deleted_leaves_the_index():
+    """A VOD read back from disk must still exist, or it is a dead link.
+
+    Twitch deletes broadcasts at 14 days for an unsubscribed channel, and an
+    index that only ever adds would keep offering one long after it was gone -
+    chosen as the covering broadcast, opened, and found to be nothing. The
+    listing that no longer mentions it is the evidence that it went.
+    """
+    with _fresh_db() as conn:
+        two, _ = _listings({"c1": [_vod_on("c1", "v1", 0, 3600),
+                                   _vod_on("c1", "v2", 7200, 3600)]})
+        _prefetch_videos(two, {"c1"}, ResolveReport(), conn, 1000)
+        _asked_at(conn, 0)
+        one, _ = _listings({"c1": [_vod_on("c1", "v2", 7200, 3600)]})
+        _prefetch_videos(one, {"c1"}, ResolveReport(), conn, 1000)
+        left = {r[0] for r in conn.execute("SELECT id FROM twitch_vod")}
+    assert left == {"v2"}
+
+
+def test_a_listing_that_hit_its_ceiling_does_not_delete_what_it_could_not_reach():
+    """Pruning is bounded by how far back the listing actually got.
+
+    `videos` asks for a hundred broadcasts, so a busy channel's older ones
+    are absent because the page ran out rather than because they were
+    deleted. Reading that as an absence would throw away exactly the rows a
+    long window needs, and silently.
+    """
+    full = [_vod_on("c1", f"v{i}", 100_000 + i * 7200, 3600)
+            for i in range(LISTING_CEILING)]
+    with _fresh_db() as conn:
+        old, _ = _listings({"c1": [_vod_on("c1", "ancient", 0, 3600)]})
+        _prefetch_videos(old, {"c1"}, ResolveReport(), conn, 1000)
+        _asked_at(conn, 0)
+        recent, _ = _listings({"c1": full})
+        _prefetch_videos(recent, {"c1"}, ResolveReport(), conn, 1000)
+        left = {r[0] for r in conn.execute("SELECT id FROM twitch_vod")}
+    assert "ancient" in left and len(left) == LISTING_CEILING + 1

@@ -528,6 +528,12 @@ class ResolveReport:
     # a `likely` that the same scan found when nothing failed.
     listings_failed: int = 0
     listings_known: int = 0
+    # Listings read back whole from `shared.twitch_vod` rather than fetched,
+    # because the channel was listed after this match had already ended.
+    # Apart from `listings_known`, which is only the empty answer: this one
+    # is the channel that *has* broadcasts and whose listing we hold, which
+    # is the request there was previously no way to avoid making twice.
+    listings_stored: int = 0
     # Listings this scan already had in hand because an earlier match in the
     # same scan needed the same channel. Counted apart from `listings_known`,
     # which is the channel being known to have no archive at all: one is a
@@ -1038,6 +1044,13 @@ def _prefix_related(a: str, b: str, *, min_len: int = 3) -> bool:
 # the one way the comparison in `_no_archive_before` could be wrong.
 LISTING_SKEW_S = 60
 
+# How many broadcasts one listing asks for, and therefore the count at which
+# a listing has to be read as truncated rather than as complete. `videos` is
+# called with it everywhere; it is named here because `_remember_listing`
+# cannot tell "this channel has no older broadcasts" from "the page ran out"
+# without it.
+LISTING_CEILING = 100
+
 
 def _no_archive_before(conn: sqlite3.Connection, ids: list[str],
                        match_end: int) -> set[str]:
@@ -1070,6 +1083,107 @@ def _no_archive_before(conn: sqlite3.Connection, ids: list[str],
             (cutoff, *chunk),
         ))
     return out
+
+
+def _remember_listing(conn: sqlite3.Connection, channel_id: str,
+                      vods: list[Vod], *, ceiling: int = LISTING_CEILING) -> None:
+    """Write down a whole broadcast listing, and when it was read.
+
+    `twitch_no_archive` applies the retroactivity argument to the absence of
+    an archive and stops there, so the listings themselves were written to
+    `twitch_vod` and never read back: nothing recorded *when* they were taken,
+    and without that a stored listing cannot be told from a stale one.
+
+    The argument is the same one and it covers the whole answer. A VOD is
+    never added to a broadcast that is already over, so a listing read at T
+    is complete about every match that had ended before T - not merely
+    complete about whether there were any.
+
+    Rows for broadcasts this listing no longer mentions are dropped, because
+    otherwise a deleted VOD would live in the index forever and be chosen as
+    covering a match it can no longer be read from - Twitch removes
+    broadcasts at fourteen days for an unsubscribed channel, so that is the
+    common case and not the odd one.
+
+    How far back the deletion reaches is the part to get right. A listing
+    that came back short of `ceiling` reached the end of the channel's
+    archive, so anything it does not mention is genuinely gone. A listing
+    that filled the ceiling stopped because the page ran out, and the
+    broadcasts below its oldest entry are absent for that reason rather than
+    because they were deleted - reading that as an absence would quietly
+    throw away exactly the rows a long window needs.
+    """
+    now = int(time.time())
+    conn.execute(
+        "INSERT INTO shared.twitch_listing (channel_id, listed_at_epoch, vod_count) "
+        "VALUES (?,?,?) ON CONFLICT(channel_id) DO UPDATE SET "
+        "listed_at_epoch = excluded.listed_at_epoch, vod_count = excluded.vod_count",
+        (channel_id, now, len(vods)),
+    )
+    if vods:
+        keep = {v.id for v in vods}
+        marks = ",".join("?" * len(keep))
+        sql = (f"DELETE FROM shared.twitch_vod WHERE channel_id = ? "
+               f"AND id NOT IN ({marks})")
+        args: list[object] = [channel_id, *keep]
+        if len(vods) >= ceiling:
+            sql += " AND created_epoch >= ?"
+            args.append(min(v.created_epoch for v in vods))
+        conn.execute(sql, args)
+        for vod in vods:
+            _remember_vod(conn, vod)
+    else:
+        conn.execute("DELETE FROM shared.twitch_vod WHERE channel_id = ?",
+                     (channel_id,))
+
+
+def _stored_listings(conn: sqlite3.Connection, ids: list[str],
+                     match_end: int) -> dict[str, list[Vod]]:
+    """The listings already on disk that are complete answers about this match.
+
+    Same comparison as `_no_archive_before` and for the same reason: a
+    listing read after the match ended cannot be missing a broadcast that
+    covered it, because a VOD comes into being with its broadcast. A listing
+    read *before* the match ended is simply absent from this and gets asked
+    for again.
+
+    This is the lever the whole five-minute budget turns on. Broadcast
+    listings were 3,243 of a hundred-match scan's 4,336 Twitch requests
+    (OPEN.md section 4) and there is no batch form of the question, so the
+    only way to stop paying for them is to have already paid once.
+    """
+    if not ids or match_end <= 0:
+        return {}
+    cutoff = match_end + LISTING_SKEW_S
+    answered: dict[str, list[Vod]] = {}
+    for start_i in range(0, len(ids), 400):
+        chunk = ids[start_i:start_i + 400]
+        marks = ",".join("?" * len(chunk))
+        for row in conn.execute(
+            f"SELECT channel_id FROM shared.twitch_listing "
+            f"WHERE listed_at_epoch >= ? AND channel_id IN ({marks})",
+            (cutoff, *chunk),
+        ):
+            answered[row["channel_id"]] = []
+    if not answered:
+        return {}
+    known = sorted(answered)
+    for start_i in range(0, len(known), 400):
+        chunk = known[start_i:start_i + 400]
+        marks = ",".join("?" * len(chunk))
+        for row in conn.execute(
+            f"SELECT id, channel_id, stream_id, title, created_at, created_epoch, "
+            f"duration_s, url FROM shared.twitch_vod WHERE channel_id IN ({marks})",
+            chunk,
+        ):
+            answered[row["channel_id"]].append(Vod(
+                id=row["id"], channel_id=row["channel_id"],
+                stream_id=row["stream_id"], title=row["title"] or "",
+                created_at=row["created_at"], created_epoch=row["created_epoch"],
+                duration_s=row["duration_s"],
+                url=row["url"] or f"https://www.twitch.tv/videos/{row['id']}",
+            ))
+    return answered
 
 
 def _remember_archive_state(conn: sqlite3.Connection, channel_id: str,
@@ -1111,11 +1225,22 @@ def _prefetch_videos(
     ids = sorted(channel_ids)
     if not ids:
         return out
-    known = _no_archive_before(conn, ids, match_end) if conn is not None else set()
+    if conn is not None:
+        # The whole listing first, then the older note that only recorded
+        # emptiness. Both rest on the same argument and the first subsumes
+        # the second; the second stays because every database on disk was
+        # written before the first existed.
+        stored = _stored_listings(conn, ids, match_end)
+        out.update(stored)
+        report.listings_stored += len(stored)
+        rest = [cid for cid in ids if cid not in stored]
+        known = _no_archive_before(conn, rest, match_end)
+    else:
+        known = set()
     for cid in known:
         out[cid] = []
     report.listings_known += len(known)
-    ask = [cid for cid in ids if cid not in known]
+    ask = [cid for cid in ids if cid not in out]
     if not ask:
         return out
     with ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(ask))) as pool:
@@ -1140,8 +1265,7 @@ def _prefetch_videos(
                 # Written here, once per channel, rather than once per
                 # candidate holding it. The same listing used to be walked
                 # again for every player it was a candidate for.
-                for vod in got:
-                    _remember_vod(conn, vod)
+                _remember_listing(conn, cid, got)
     return out
 
 
@@ -1249,8 +1373,7 @@ class Lookups:
             if not isinstance(vods, list):
                 continue
             _remember_archive_state(conn, cid, bool(vods))
-            for vod in vods:
-                _remember_vod(conn, vod)
+            _remember_listing(conn, cid, vods)
 
     def warm(self, names: list[str], match_end: int) -> set[str]:
         """Fetch the next match's searches and listings, off the main thread.
@@ -1287,6 +1410,7 @@ class Lookups:
             if not wanted:
                 return candidates
             known: set[str] = set()
+            stored: dict[str, list[Vod]] = {}
             if self.db_path is not None:
                 try:
                     ro = sqlite3.connect(
@@ -1294,12 +1418,23 @@ class Lookups:
                     ro.row_factory = sqlite3.Row
                     try:
                         db.attach_shared(ro, Path(self.db_path), read_only=True)
-                        known = _no_archive_before(ro, sorted(wanted), match_end)
+                        stored = _stored_listings(ro, sorted(wanted), match_end)
+                        known = _no_archive_before(
+                            ro, sorted(wanted - set(stored)), match_end)
                     finally:
                         ro.close()
                 except sqlite3.Error:
                     known = set()
-            ask = sorted(wanted - known)
+                    stored = {}
+            if stored:
+                # Already on disk and already written down, so these go into
+                # the scan's memory without joining `_unwritten`: writing them
+                # back would be the main thread re-saving what it read.
+                with self._lock:
+                    for cid, vods in stored.items():
+                        self._listings.setdefault(cid, vods)
+                self.report.listings_stored += len(stored)
+            ask = sorted(wanted - known - set(stored))
             if not ask:
                 return candidates
             with ThreadPoolExecutor(

@@ -128,3 +128,52 @@ CREATE TABLE IF NOT EXISTS scan_in_flight (
     -- resume a scan that was in fact getting somewhere.
     progress        INTEGER
 );
+
+-- Who was live on Valorant, and when.
+--
+-- Twitch sells no historical presence endpoint - PLAN.md section 1 records
+-- that `/helix/streams` and `search/channels` answer only for right now, and
+-- that Streams Charts sells the past. So the past is written down as it
+-- happens instead. Measured 2026-12-01: the whole live VALORANT category
+-- paginates in 29 requests, 3.3 seconds, 2,340 distinct channels - about 3.6%
+-- of the 800-point bucket at one sweep a minute, which is affordable
+-- continuously in a way that 34 broadcast listings a match is not.
+--
+-- A stream row carries its own `started_at`, which is the real start rather
+-- than the moment we noticed, so one sweep records a complete interval back
+-- to the beginning of every broadcast currently running. Only the end is
+-- quantised by the sweep period, and the end is the side that matters least:
+-- a match that ended before `last_seen_epoch` is inside the broadcast whether
+-- or not we saw the last minute of it.
+--
+-- Keyed on the stream rather than the channel because a channel streams many
+-- times, and `stream_id` is what `twitch_vod.stream_id` joins back to.
+CREATE TABLE IF NOT EXISTS twitch_live (
+    stream_id       TEXT PRIMARY KEY,
+    channel_id      TEXT NOT NULL,
+    login           TEXT NOT NULL,
+    game_id         TEXT NOT NULL,
+    title           TEXT,
+    started_epoch   INTEGER NOT NULL,   -- the stream's own started_at
+    last_seen_epoch INTEGER NOT NULL,   -- the last sweep that still saw it
+    first_seen_epoch INTEGER NOT NULL   -- the first sweep that saw it
+);
+
+CREATE INDEX IF NOT EXISTS idx_twitch_live_window ON twitch_live (started_epoch, last_seen_epoch);
+CREATE INDEX IF NOT EXISTS idx_twitch_live_channel ON twitch_live (channel_id);
+
+-- When a channel's broadcast listing was last read in full.
+--
+-- `twitch_no_archive` applies the retroactivity argument to the *absence* of
+-- an archive: a VOD is never added after the fact, so "none at that moment"
+-- is permanent for every match that had already ended. The same argument
+-- holds for the whole listing and not only for its emptiness - a listing taken
+-- at T is a complete answer about every match that ended before T - but
+-- nothing recorded when the listing was taken, so `twitch_vod` could be
+-- written and never read. This is the missing column, kept as its own table so
+-- that a channel with no VODs is recorded here too.
+CREATE TABLE IF NOT EXISTS twitch_listing (
+    channel_id      TEXT PRIMARY KEY,
+    listed_at_epoch INTEGER NOT NULL,
+    vod_count       INTEGER NOT NULL
+);

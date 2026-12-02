@@ -625,3 +625,57 @@ def highlights(
 
 if __name__ == "__main__":
     app()
+
+
+@app.command()
+def roster(
+    once: Annotated[
+        bool, typer.Option("--once", help="One sweep and stop, rather than a loop.")
+    ] = False,
+    every: Annotated[
+        int, typer.Option(help="Seconds between sweeps.")
+    ] = 0,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
+) -> None:
+    """Write down who is live on Valorant, so the past can be queried later.
+
+    Twitch answers "who is broadcasting?" only for right now, so the past has
+    to be recorded as it happens. One pass over the whole live VALORANT
+    category is 29 requests and about three seconds, which at a sweep every
+    two minutes is under 2% of the rate limit - against the 34 broadcast
+    listings a match that this exists to remove.
+
+    Meant to run unattended beside the app. It touches nothing a scan writes
+    except the shared Twitch cache, and a sweep that fails is simply a sweep
+    that did not happen.
+    """
+    _setup_logging(verbose)
+    if not verbose:
+        # A sweep is 29 requests every two minutes forever, and httpx logs
+        # each one at INFO. Left on, the only thing in the log would be the
+        # thing that never needs reading.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+    cfg = _config(require_api_key=False)
+    if not cfg.has_twitch:
+        typer.secho("Twitch credentials are not set; nothing to sweep.",
+                    fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    from clipsvalorant import roster as roster_mod
+    from clipsvalorant.twitch import TwitchClient
+
+    gap = every or roster_mod.SWEEP_EVERY_S
+    with db.session(cfg.db_path) as conn:
+        with TwitchClient(cfg.twitch_client_id, cfg.twitch_client_secret) as client:
+            game_id = client.game_id("VALORANT")
+            if not game_id:
+                typer.secho("Could not find the VALORANT category.",
+                            fg=typer.colors.RED, err=True)
+                raise typer.Exit(1)
+            while True:
+                began = _dt.datetime.now(_dt.timezone.utc)
+                report = roster_mod.sweep_once(client, conn, game_id)
+                typer.echo(f"[{began.strftime('%Y-%m-%d %H:%M:%S')}Z] "
+                           f"{report.summary()}")
+                if once:
+                    return
+                time.sleep(max(5.0, gap - report.seconds))
