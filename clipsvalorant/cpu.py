@@ -38,6 +38,9 @@ import os
 # that is throttled there, which no API reports.
 _VAR = "CLIPS_CPU"
 
+# How many matches may be resolved at once, when the default is not wanted.
+_MATCHES_VAR = "CLIPS_MATCHES"
+
 
 def budget() -> int:
     """Threads worth spending on one piece of work at a time."""
@@ -82,6 +85,45 @@ def readers() -> tuple[int, int]:
     have = budget()
     workers = max(1, min(MAX_READERS, have // 2))
     return workers, max(1, have // workers)
+
+
+# The most matches to resolve at once. Two rather than four because what
+# gets divided is the readers: a scan builds one set of OCR engines, and
+# overlapping matches partitions that set rather than adding to it. Four
+# matches on this laptop would be four watchers holding one engine each,
+# which is the "1 core, 12 threads" row above read backwards - the engines
+# stop helping each other inside a candidate and start waiting on four
+# different VODs.
+#
+# The reason to overlap at all is dead time, not throughput. Measured on
+# `tonza#yxa`, 61 matches on this laptop: the median match costs 0.94s and
+# the slowest twenty carry 90% of the scan, while ffmpeg and OCR together
+# kept only 1.93 of twelve cores busy. For most of a scan the readers have
+# nothing to do, and two matches in flight is what feeds them without
+# halving what a heavy candidate gets.
+MAX_MATCHES = 2
+
+
+def matches() -> int:
+    """How many matches to resolve at once.
+
+    Bounded by the reader width and never above it, because a match that
+    cannot be handed an engine of its own is a match queueing for somebody
+    else's. A host granted one core reads one frame at a time and therefore
+    resolves one match at a time - which is exactly what it did before any
+    of this existed, and is the property that matters on the deployed box.
+
+    `CLIPS_MATCHES` pins it. That exists for two reasons and both are worth
+    the variable: it is how the two arms of an A/B can be the same binary
+    with one knob between them rather than two checkouts, and it is how a
+    host that turns out to dislike the overlap is told to stop doing it
+    without a deploy.
+    """
+    raw = os.environ.get(_MATCHES_VAR, "").strip()
+    wide, _ = readers()
+    if raw.isdigit() and int(raw) > 0:
+        return max(1, min(int(raw), wide))
+    return max(1, min(MAX_MATCHES, wide))
 
 
 def throttled() -> bool:

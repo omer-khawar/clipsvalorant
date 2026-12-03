@@ -158,6 +158,12 @@ CLIP_WINDOWS_KEPT = 4
 # simply used by whoever wants it next.
 PREFETCH_WAIT_S = 20.0
 
+# How long one match waits for another to finish buying a listing or a name
+# search they both want. Bounded rather than indefinite only as a belt and
+# braces: the fetch releases its claim from a `finally`, so the wait always
+# ends. Waking early costs one more turn of the loop and nothing else.
+LISTING_WAIT_S = 30.0
+
 # How many of the next match's broadcasts to resolve playlists for while this
 # match's frames are being read. `ytdlp playlist` was 49.5s of a 418s scan -
 # 17 calls, one per broadcast opened, each about 2.4s of a subprocess starting
@@ -708,6 +714,63 @@ def build_watcher(cache_dir, *, limit: int = MAX_FRAMES) -> tuple["Watcher | Non
     if not watcher.ready:
         return None, "no OCR engine (pip install 'clipsvalorant[vision]')"
     return watcher, ""
+
+
+def build_watchers(cache_dir, count: int,
+                   *, limit: int = MAX_FRAMES) -> tuple[list["Watcher"], str]:
+    """`count` watchers sharing this machine's reader width between them.
+
+    One OCR engine must never be read from by two threads at once, so matches
+    that run together cannot share a watcher. They divide one instead: the
+    width `cpu.readers` chose is split between them and the threads given to
+    each engine are left alone, so a scan asks onnxruntime for the same total
+    whether it overlaps matches or not. That invariant is the whole safety of
+    this - over-asking is the one mistake in this codebase with a measured
+    price on it, 2.03s a frame against 19.39s.
+
+    The `FrameReader` is deliberately *not* divided. It is the on-disk frame
+    cache and the resolved-playlist memory, and both are worth more shared
+    than owned: the vodder warms playlists into it a match ahead, and a
+    second watcher with its own would re-resolve every one of them.
+    """
+    missing = missing_tools()
+    if missing:
+        return [], f"{' and '.join(missing)} not on PATH"
+    wide, threads = cpu.readers()
+    count = max(1, min(count, wide))
+    frames = FrameReader(cache_dir)
+    out: list[Watcher] = []
+    for i in range(count):
+        # The remainder goes to the earliest watchers rather than being
+        # dropped, so three engines across two matches is 2 and 1.
+        mine = wide // count + (1 if i < wide % count else 0)
+        watcher = Watcher(
+            frames, Reader(threads=threads), limit=limit,
+            spares=tuple(Reader(threads=threads) for _ in range(mine - 1)),
+        )
+        if not watcher.ready:
+            return [], "no OCR engine (pip install 'clipsvalorant[vision]')"
+        out.append(watcher)
+    return out, ""
+
+
+def _merge_report(into: "ResolveReport", other: "ResolveReport") -> None:
+    """Fold a match's own report into the scan's.
+
+    Each overlapped match counts into a report of its own rather than into
+    the shared one, because `report.x += 1` is a load and a store with a
+    thread switch available between them, and this program's whole method of
+    argument is counting. Merging under the caller's lock is what keeps the
+    totals exact once matches run together.
+    """
+    for name in other.__dataclass_fields__:
+        mine, theirs = getattr(into, name), getattr(other, name)
+        if isinstance(mine, bool) or not isinstance(mine, (int, list)):
+            continue
+        if isinstance(mine, list):
+            mine.extend(theirs)
+        else:
+            setattr(into, name, mine + theirs)
 
 
 def vod_link(vod_id: str, offset_s: int) -> str:
@@ -1424,6 +1487,7 @@ class Lookups:
 
     __slots__ = ("client", "_searches", "_listings", "_bios", "_lock",
                  "report", "_unwritten", "db_path", "game_id",
+                 "_listing_now", "_searching",
                  "_clips", "_clipping")
 
     def __init__(self, client: TwitchClient, report: ResolveReport,
@@ -1452,6 +1516,11 @@ class Lookups:
         # is five requests spent to learn what is already on its way.
         self._clips: dict[tuple[str, int, int], list[dict]] = {}
         self._clipping: set[tuple[str, int, int]] = set()
+        # Channels whose listing is in flight right now, and names whose
+        # search is, so a second match waits for that answer instead of
+        # buying it again.
+        self._listing_now: set[str] = set()
+        self._searching: set[str] = set()
         self._lock = threading.Condition()
 
     # ---- Layer 1 -------------------------------------------------------
@@ -1461,28 +1530,67 @@ class Lookups:
 
         Keyed on the name as Twitch sees it, so two players whose names
         differ only in case or punctuation are one question.
+
+        Claimed while in flight, exactly as `listings` is and for the same
+        reason. With two matches running there are four threads asking -
+        two main paths and two warmers - and a name that is neither
+        answered nor claimed between the look and the answer is a search
+        bought twice. This waits for the other thread rather than skipping,
+        because a name with no search reads as a player with no candidates
+        and is ruled out without a word.
         """
-        want: list[str] = []
+        keys: dict[str, str] = {}
         for name in names:
             key = normalise(name)
-            if key and key not in self._searches and name not in want:
-                want.append(name)
-        if want:
-            with ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(want))) as pool:
-                jobs = {pool.submit(self.client.search_channels, n, limit=40): n
-                        for n in want}
-                for job, name in jobs.items():
-                    try:
-                        self._searches[normalise(name)] = job.result()
-                    except Exception as exc:
-                        self._searches[normalise(name)] = str(exc)
-            self.report.searches_read += len(want)
+            if key:
+                keys.setdefault(key, name)
+        tried: set[str] = set()
+        while True:
+            with self._lock:
+                need = {k for k in keys if k not in self._searches}
+                fresh = {k for k in need
+                         if k not in self._searching and k not in tried}
+                if fresh:
+                    self._searching |= fresh
+                    tried |= fresh
+                # Only what is still missing, for the reason `listings`
+                # gives at the same line.
+                waiting = not fresh and any(
+                    k in self._searching for k in need)
+            if fresh:
+                ask = [keys[k] for k in sorted(fresh)]
+                got: dict[str, list[dict] | str] = {}
+                try:
+                    with ThreadPoolExecutor(
+                        max_workers=min(LOOKUP_WORKERS, len(ask))
+                    ) as pool:
+                        jobs = {pool.submit(self.client.search_channels, n,
+                                            limit=40): n for n in ask}
+                        for job, name in jobs.items():
+                            try:
+                                got[normalise(name)] = job.result()
+                            except Exception as exc:
+                                got[normalise(name)] = str(exc)
+                finally:
+                    with self._lock:
+                        self._searches.update(got)
+                        self._searching -= fresh
+                        self._lock.notify_all()
+                self.report.searches_read += len(ask)
+                continue
+            if not waiting:
+                break
+            with self._lock:
+                if any(k in self._searching for k in keys
+                       if k not in self._searches):
+                    self._lock.wait(timeout=LISTING_WAIT_S)
         out: dict[str, list[dict] | str] = {}
-        for name in names:
-            got = self._searches.get(normalise(name))
-            if got is not None:
-                out[name] = got
-        self.report.searches_known += len(names) - len(want)
+        with self._lock:
+            for name in names:
+                got_one = self._searches.get(normalise(name))
+                if got_one is not None:
+                    out[name] = got_one
+        self.report.searches_known += len(names) - len(tried)
         return out
 
     # ---- the broadcast listing ------------------------------------------
@@ -1490,14 +1598,78 @@ class Lookups:
     def listings(
         self, channel_ids: set[str], conn: sqlite3.Connection, match_end: int
     ) -> dict[str, list[Vod] | str]:
-        """Each channel's broadcasts, asked once per scan rather than per match."""
-        with self._lock:
-            fresh = {cid for cid in channel_ids if cid not in self._listings}
-        if fresh:
-            got = _prefetch_videos(self.client, fresh, self.report, conn, match_end)
+        """Each channel's broadcasts, asked once per scan rather than per match.
+
+        "Once per scan" has to survive two matches running at once. Asked by
+        one thread, this could only ever find a listing already in hand or
+        not; asked by two, both can look before either stores, and the same
+        channel is then bought twice - a straight addition to the request
+        count, which is the budget this program is actually up against. So a
+        channel being fetched is remembered while it is in flight and the
+        second thread waits for the first, the same way `clips` does.
+        """
+        want = set(channel_ids)
+        # Channels this call has already been to Twitch for. Without it, a
+        # fetch that raises outright would release its claim, find the same
+        # channels unclaimed on the next turn of the loop, and try them
+        # again forever.
+        tried: set[str] = set()
+        while True:
             with self._lock:
-                self._listings.update(got)
-        self.report.listings_reused += len(channel_ids) - len(fresh)
+                need = {cid for cid in want if cid not in self._listings}
+                fresh = {cid for cid in need
+                         if cid not in self._listing_now
+                         and cid not in tried}
+                if fresh:
+                    self._listing_now |= fresh
+                    tried |= fresh
+                # Only what is still missing. A channel both answered and
+                # claimed is a state the claim holder never leaves - it
+                # stores and releases in the same breath - but one leaked
+                # claim makes it, and waiting then waits for a notify that
+                # has already been sent. Leaked on purpose, the caller sat
+                # in `wait` with the answer in the dict beside it.
+                waiting = not fresh and any(
+                    cid in self._listing_now for cid in need)
+            if fresh:
+                got: dict = {}
+                try:
+                    got = _prefetch_videos(self.client, fresh, self.report,
+                                           conn, match_end)
+                finally:
+                    with self._lock:
+                        # Stored and released in the same breath. Released
+                        # first, a waiter could wake to find the channel
+                        # neither in hand nor in flight and buy it again,
+                        # which is the whole point of the set.
+                        self._listings.update(got)
+                        self._listing_now -= fresh
+                        self._lock.notify_all()
+                continue
+            if not waiting:
+                break
+            # Somebody else is still buying the rest of what we need, and
+            # we have to have it: a channel missing from this answer reads
+            # to the caller as a channel with no broadcast, and a candidate
+            # with no broadcast is ruled out without a word.
+            #
+            # Let go of the database first. The fetch above left an
+            # uncommitted write on this connection, SQLite allows one
+            # writer, and the thread we are about to wait for has to be
+            # able to write before it can answer. Waiting on a lock while
+            # holding one is how two workers stop each other dead - this
+            # deadlocked for the full ten-second busy timeout before the
+            # commit was moved here.
+            conn.commit()
+            with self._lock:
+                if any(cid in self._listing_now for cid in want
+                       if cid not in self._listings):
+                    self._lock.wait(timeout=LISTING_WAIT_S)
+        # Counted at the end and from what was bought, not at the start
+        # and from what was in hand. A channel this call waited for another
+        # thread to buy was in neither, and reporting it as a listing
+        # bought here would say the overlap cost requests it did not spend.
+        self.report.listings_reused += len(want - tried)
         self.write_down(conn)
         with self._lock:
             return {cid: self._listings[cid] for cid in channel_ids
@@ -1588,29 +1760,49 @@ class Lookups:
                     for cid, vods in stored.items():
                         self._listings.setdefault(cid, vods)
                 self.report.listings_stored += len(stored)
-            ask = sorted(wanted - known - set(stored))
+            # Claimed before the fetch, like the main path's. `wanted` was
+            # read a disk lookup ago and this is the only other place a
+            # listing is bought, so without the claim the warmer and the
+            # main path buy the same channel whenever they overlap - two
+            # threads' worth of overlap at one match in flight, four at
+            # two. Measured on `NJ SUPERSOLDIER#5193` over 40 matches: 747
+            # listings bought against 658, which is the whole of the
+            # request count overlapping added.
+            #
+            # Skipping rather than waiting, because everything here is a
+            # hint: a channel somebody else is already buying will be in
+            # hand by the time the match that needs it asks.
+            with self._lock:
+                ask = [cid for cid in sorted(wanted - known - set(stored))
+                       if cid not in self._listings
+                       and cid not in self._listing_now]
+                self._listing_now |= set(ask)
             if not ask:
                 return candidates
-            with ThreadPoolExecutor(
-                max_workers=min(LOOKUP_WORKERS, len(ask))
-            ) as pool:
-                jobs = {pool.submit(self.client.videos, cid, limit=100): cid
-                        for cid in ask}
-                got: dict[str, list[Vod] | str] = {}
-                for job, cid in jobs.items():
-                    try:
-                        got[cid] = job.result()
-                    except Exception as exc:
-                        got[cid] = str(exc)
-                        self.report.listings_failed += 1
-                        log.warning(
-                            "could not list broadcasts for channel %s: %s",
-                            cid, exc)
-            with self._lock:
-                for cid, vods in got.items():
-                    if cid not in self._listings:
-                        self._listings[cid] = vods
-                        self._unwritten.add(cid)
+            got: dict[str, list[Vod] | str] = {}
+            try:
+                with ThreadPoolExecutor(
+                    max_workers=min(LOOKUP_WORKERS, len(ask))
+                ) as pool:
+                    jobs = {pool.submit(self.client.videos, cid, limit=100): cid
+                            for cid in ask}
+                    for job, cid in jobs.items():
+                        try:
+                            got[cid] = job.result()
+                        except Exception as exc:
+                            got[cid] = str(exc)
+                            self.report.listings_failed += 1
+                            log.warning(
+                                "could not list broadcasts for channel %s: %s",
+                                cid, exc)
+            finally:
+                with self._lock:
+                    for cid, vods in got.items():
+                        if cid not in self._listings:
+                            self._listings[cid] = vods
+                            self._unwritten.add(cid)
+                    self._listing_now -= set(ask)
+                    self._lock.notify_all()
             self.report.listings_read += len(ask)
             self.report.listings_prefetched += len(ask)
         except Exception as exc:  # a hint must never fail a scan
@@ -1718,7 +1910,14 @@ class Lookups:
             raise
         with self._lock:
             self._clips[key] = got
-            while len(self._clips) > CLIP_WINDOWS_KEPT:
+            # Scaled by how many matches are in the air, because the
+            # cap is there to bound memory and the warmer buys a window
+            # per match ahead. Held at four with two matches running,
+            # a window warmed for one worker was evicted before the
+            # other asked for it, and it was bought a second time:
+            # measured, 52 windows over 40 matches against 40.
+            keep = CLIP_WINDOWS_KEPT * max(1, cpu.matches())
+            while len(self._clips) > keep:
                 self._clips.pop(next(iter(self._clips)))
             self._clipping.discard(key)
             self._lock.notify_all()
@@ -2005,6 +2204,16 @@ def resolve_match(
         if hi - lo < MIN_WATCH_WINDOW_S:
             return
         length = float(end - start)
+        # Let go of the write lock before reading frames. Everything above
+        # has been written but not committed, SQLite allows one writer, and
+        # the read below takes seconds - so without this a second match in
+        # flight waits out the whole busy timeout and then raises. It cost
+        # four of forty matches before it was here.
+        #
+        # Free where nothing is overlapping. Measured on `tonza#yxa`, 61
+        # matches: a scan's 5,994 writes cost 0.44s of a 289.1s wall, so
+        # committing them in more pieces is not a cost worth naming.
+        conn.commit()
         seen = watch(
             watcher.reader, watcher.frames, cand.vod.id,
             base, kills, lobby, my_name,
@@ -2056,6 +2265,9 @@ def resolve_match(
         if cal.measured:
             report.calibrated_free += 1
         else:
+            # The same reason as before `watch`: this reads frames too,
+            # and a write transaction must not be open across it.
+            conn.commit()
             cal = calibrate.measure(
                 watcher.reader, watcher.frames, cand.vod.id,
                 base=base, starts=round_starts, window=(lo, hi),
@@ -2543,10 +2755,15 @@ def resolve_recent(
             report.errors.append("No matching match in the database.")
             return report
 
-        watcher = None
+        # One watcher per match we are willing to have in the air at once.
+        # `cpu.matches` returns 1 on a host that grants one core, and one
+        # watcher is the serial loop unchanged, so nothing here reaches the
+        # deployed box.
+        watchers: list[Watcher] = []
         if watch_vods:
-            watcher, why = build_watcher(cfg.db_path.parent / "frames")
-            if watcher is None:
+            watchers, why = build_watchers(cfg.db_path.parent / "frames",
+                                           cpu.matches())
+            if not watchers:
                 report.errors.append(f"not reading VODs: {why}")
 
         with TwitchClient(cfg.twitch_client_id, cfg.twitch_client_secret,
@@ -2590,7 +2807,7 @@ def resolve_recent(
                 while True:
                     _resolve_rows(
                         conn, client, cfg, rows, report=report,
-                        game_id=game_id, watcher=watcher, cancel=cancel,
+                        game_id=game_id, watchers=watchers, cancel=cancel,
                         lookups=lookups, warmer=warmer, vodder=vodder,
                         clipper=clipper, on_match=on_match,
                     )
@@ -2625,8 +2842,31 @@ def resolve_recent(
     return report
 
 
-def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
+def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watchers,
                   cancel, lookups, warmer, vodder, clipper, on_match):
+    """Resolve these matches, one at a time or several at once.
+
+    The split is deliberate rather than tidy. A host granted one core builds
+    one watcher and runs `_resolve_serially`, which is the loop this program
+    has always had, unchanged and not merely equivalent - so the deployed
+    box carries none of the risk of the laptop's concurrency. That is the
+    same bargain `cpu.readers` already strikes, for the same reason.
+    """
+    if len(watchers) > 1 and len(rows) > 1:
+        _resolve_overlapped(
+            client, cfg, rows, report=report, game_id=game_id,
+            watchers=watchers, cancel=cancel, lookups=lookups,
+            warmer=warmer, vodder=vodder, clipper=clipper, on_match=on_match)
+        return
+    _resolve_serially(
+        conn, client, cfg, rows, report=report, game_id=game_id,
+        watcher=watchers[0] if watchers else None, cancel=cancel,
+        lookups=lookups, warmer=warmer, vodder=vodder, clipper=clipper,
+        on_match=on_match)
+
+
+def _resolve_serially(conn, client, cfg, rows, *, report, game_id, watcher,
+                      cancel, lookups, warmer, vodder, clipper, on_match):
     """The scan loop itself, so that the thread running a match ahead of it
     is shut down by one `finally` rather than by every path out of here."""
     ahead: "Future | None" = None
@@ -2725,3 +2965,168 @@ def _resolve_rows(conn, client, cfg, rows, *, report, game_id, watcher,
             except Exception:
                 log.debug("progress callback failed", exc_info=True)
 
+
+def _resolve_overlapped(client, cfg, rows, *, report, game_id, watchers,
+                        cancel, lookups, warmer, vodder, clipper, on_match):
+    """The same loop, with several matches in the air at once.
+
+    Why there is anything to gain. Measured on `tonza#yxa`, 61 matches on a
+    twelve-core laptop: the median match costs 0.94s and the slowest twenty
+    carry 90% of the scan, while ffmpeg and OCR together kept 1.93 cores
+    busy over 289 seconds. The frame readers are idle for most of a scan and
+    the cheap matches are what can be run beside a heavy one for free. The
+    ceiling is not the CPU either way - it is Twitch, at 800 points of burst
+    and 13.3 a second after that, which is why nothing here buys a request
+    the serial loop would not have bought.
+
+    Three things are owned rather than shared, and that is the whole of the
+    thread safety.
+
+    Each worker opens its own connection, in autocommit. A match's writes
+    are spread over its whole length, so one transaction per match is a
+    write lock held across every Twitch call and every frame read in it -
+    and SQLite grants one. That is not theoretical: it cost four of forty
+    matches to `database is locked` before the connections were switched.
+    Committing as it goes is affordable because the writes are small and
+    quick - measured on `tonza#yxa`, 61 matches, a scan's 5,994 writes cost
+    0.44s of a 289.1s wall - and they need no atomicity, because a match
+    half written is a state `resolve_finished` already exists to read.
+
+    Each worker owns a watcher, because an OCR engine read by two threads at
+    once is undefined behaviour and `build_watchers` has already divided the
+    machine's reader width between them.
+
+    Each match counts into a report of its own, merged under `lock`. A bare
+    `report.x += 1` is a load and a store with a thread switch available in
+    between, and counting is how this program argues; losing increments
+    would corrupt the instrument before it corrupted anything else.
+
+    `Lookups` *is* shared, deliberately - it is the memory that stops a
+    channel being listed twice, and sharing it is what keeps the request
+    count flat. It has always guarded itself for the warmer thread, and its
+    listings now hold an in-flight set so that two matches wanting the same
+    channel wait on one fetch rather than making two.
+    """
+    width = len(watchers)
+    lock = threading.Lock()
+    handing = iter(range(len(rows)))
+
+    def take() -> "int | None":
+        with lock:
+            return next(handing, None)
+
+    def finish(sub: "ResolveReport", row_id: str, *, tell: bool) -> None:
+        with lock:
+            _merge_report(report, sub)
+            if tell and on_match is not None:
+                try:
+                    on_match(row_id, report)
+                except Exception:
+                    log.debug("progress callback failed", exc_info=True)
+
+    def run(slot: int) -> None:
+        watcher = watchers[slot]
+        own = db.connect(cfg.db_path)
+        # Every write commits as it is made. SQLite grants one write lock,
+        # and a worker that opens a transaction early in a match holds it
+        # until the match ends - across every Twitch call and every frame
+        # read in between - so the other worker waits out the ten-second
+        # busy timeout and loses its match. Committing before each slow
+        # call fixes the slow calls you remember and not the one you
+        # forget; committing always removes the class.
+        #
+        # It is affordable because the writes are small and there are not
+        # many. Measured on this laptop against this schema, 3,000 upserts
+        # into a WAL database cost 0.01s in one transaction and 0.32s in
+        # three thousand, and a scan makes about six thousand of them -
+        # two thirds of a second to never hold the lock at all. Nothing
+        # here needs the atomicity either: a match half-written is a state
+        # this program already expects, which `resolve_finished` reads.
+        own.isolation_level = None
+        try:
+            while not cancel.cancelled:
+                position = take()
+                if position is None:
+                    return
+                row = rows[position]
+                match = Match.model_validate(json.loads(row["raw_json"]))
+                me = match.find_me(cfg.riot_name, cfg.riot_tag)
+                if me is None:
+                    continue
+                # A match ahead means `width` ahead, not one: the next row in
+                # the list is already somebody else's and they are warming it.
+                # This is a hint and nothing waits on it, which is why it is
+                # allowed to be approximate when the workers fall out of step.
+                upcoming = position + width
+                if upcoming < len(rows) and not cancel.cancelled:
+                    later = rows[upcoming]
+                    soon = warmer.submit(_warm_next, lookups, later,
+                                         cfg.riot_name, cfg.riot_tag)
+                    vodder.submit(_warm_vods, lookups, watcher, later,
+                                  cfg.riot_name, cfg.riot_tag, soon)
+                    clipper.submit(_warm_clips, lookups, later, game_id)
+                sub = ResolveReport()
+                sub.matches_checked += 1
+                try:
+                    # Before the work, for the reason the serial loop gives.
+                    # Inside the guard with everything else, because the
+                    # bookkeeping is a database write like any other and a
+                    # database write can fail: left outside, a single busy
+                    # timeout here raised out of the worker, out of the pool
+                    # and ended the whole scan with 36 of 40 matches done.
+                    own.execute(
+                        "UPDATE match SET resolve_attempts = "
+                        "resolve_attempts + 1 WHERE id = ?",
+                        (row["id"],),
+                    )
+                    own.commit()
+                    resolve_match(own, client, match, my_puuid=me.puuid,
+                                  report=sub, game_id=game_id,
+                                  watcher=watcher, cancel=cancel,
+                                  lookups=lookups)
+                    own.execute(
+                        "UPDATE match SET last_resolved_at = ?, "
+                        "resolve_finished = resolve_finished + 1 WHERE id = ?",
+                        (db.utcnow(), row["id"]),
+                    )
+                    own.commit()
+                except Cancelled:
+                    finish(sub, row["id"], tell=False)
+                    return
+                except Exception as exc:
+                    # One match must not cost the rest of the scan, and with
+                    # several in flight it must not cost the other workers
+                    # either: this goes back to the queue rather than raising
+                    # out of the pool. A match that got this far without its
+                    # closing stamp is simply not finished, which is the
+                    # answer `matches_due` already knows how to read.
+                    sub.errors.append(f"{row['id'][:8]}: {exc}")
+                    log.warning("Resolve failed on %s: %s", row["id"], exc,
+                                exc_info=True)
+                    try:
+                        own.rollback()
+                    except Exception:
+                        log.debug("rollback failed", exc_info=True)
+                    finish(sub, row["id"], tell=False)
+                    continue
+                finish(sub, row["id"], tell=True)
+        finally:
+            # Whatever the prefetch threads learned and could not store, on
+            # the way out, on a connection that is still open.
+            try:
+                lookups.write_down(own)
+                own.commit()
+            except Exception:
+                log.debug("could not write down lookups on the way out",
+                          exc_info=True)
+            own.close()
+
+    with ThreadPoolExecutor(max_workers=width,
+                            thread_name_prefix="match") as pool:
+        jobs = [pool.submit(run, slot) for slot in range(width)]
+        for job in jobs:
+            job.result()
+    if cancel.cancelled:
+        report.errors.append(
+            f"stopped after {report.matches_checked} of {len(rows)} matches"
+        )

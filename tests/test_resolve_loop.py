@@ -1355,17 +1355,597 @@ def test_a_clip_window_says_whether_a_warmer_or_a_match_walked_it(sample_payload
     assert "1 of them bought a match ahead" in report.summary()
 
 
-def test_only_a_few_clip_pools_are_kept_at_once(sample_payload):
+def test_only_a_few_clip_pools_are_kept_at_once(sample_payload, monkeypatch):
     """Five hundred clips is about 160 KB, and every other thing `Lookups`
     remembers is a handful of rows. Held for a whole scan that is 16 MB at a
     hundred matches and 40 MB at the 250 the page allows, on a box with 952 MB
     and onnxruntime already resident. Only the next match's pool is ever
     bought ahead, so there is nothing to keep beyond a couple."""
+    from clipsvalorant import cpu
     from clipsvalorant.resolve import CLIP_WINDOWS_KEPT, Lookups, ResolveReport
 
+    monkeypatch.setattr(cpu, "matches", lambda: 1)
     tw = _ClipCounter()
     shared = Lookups(tw, ResolveReport())
     for n in range(CLIP_WINDOWS_KEPT + 6):
         shared.clips("516575", n * 1000, n * 1000 + 900)
 
     assert len(shared._clips) <= CLIP_WINDOWS_KEPT
+
+
+def test_the_clip_pool_is_kept_per_match_in_flight(sample_payload, monkeypatch):
+    """The cap bounds memory; it must not evict a window somebody is about
+    to want. The warmer buys one pool per match ahead, so with two matches
+    running a four-deep cap drops a pool warmed for one worker before the
+    other asks for it - and it is then bought a second time. Measured on
+    `NJ SUPERSOLDIER#5193`: 52 clip windows over 40 matches against 40."""
+    from clipsvalorant import cpu
+    from clipsvalorant.resolve import CLIP_WINDOWS_KEPT, Lookups, ResolveReport
+
+    monkeypatch.setattr(cpu, "matches", lambda: 2)
+    tw = _ClipCounter()
+    shared = Lookups(tw, ResolveReport())
+    for n in range(CLIP_WINDOWS_KEPT * 2 + 4):
+        shared.clips("516575", n * 1000, n * 1000 + 900)
+
+    assert len(shared._clips) <= CLIP_WINDOWS_KEPT * 2
+    assert len(shared._clips) > CLIP_WINDOWS_KEPT, (
+        "two matches in flight have to be able to hold two matches' pools")
+
+
+# ---- matches that overlap ------------------------------------------------
+#
+# The serial loop is still the one a single-core host runs, so these drive
+# `_resolve_rows` directly with more than one watcher rather than going
+# through `resolve_recent`, which would hand it one.
+
+
+class _StubWatcher:
+    """Stands in for Layer 5's machinery. These tests never read a frame;
+    what is being pinned is where the bookkeeping lands when two matches are
+    in the air, not what the OCR says."""
+
+    def __init__(self, name):
+        self.name = name
+        self.frames = None
+
+
+def _overlapped(cfg, n, resolve, *, watchers=2, on_match=None):
+    """Run `n` matches through the loop with `watchers` of them in flight."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant import db
+
+    report = resolve_mod.ResolveReport()
+    cancel = resolve_mod.CancelToken()
+    client = _StubTwitch()
+    lookups = resolve_mod.Lookups(client, report)
+    pools = [ThreadPoolExecutor(max_workers=1) for _ in range(3)]
+    with db.session(cfg.db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, raw_json FROM match ORDER BY id").fetchall()
+        assert len(rows) == n, f"seeded {len(rows)} matches, wanted {n}"
+        try:
+            resolve_mod._resolve_rows(
+                conn, client, cfg, rows, report=report, game_id="valorant",
+                watchers=[_StubWatcher(i) for i in range(watchers)],
+                cancel=cancel, lookups=lookups, warmer=pools[0],
+                vodder=pools[1], clipper=pools[2], on_match=on_match,
+            )
+        finally:
+            for pool in pools:
+                pool.shutdown(wait=True)
+    return report
+
+
+def test_every_overlapped_match_is_resolved_exactly_once(
+        cfg, monkeypatch, sample_payload):
+    """A handed-out match must be handed out once. Two workers pulling from
+    one list is the whole mechanism, and the failure it would hide is the
+    quiet one: a match resolved twice costs a second set of listings and
+    writes its encounters again, while a match resolved by neither looks
+    exactly like a match where nobody was streaming."""
+    import threading
+
+    import clipsvalorant.resolve as resolve_mod
+
+    for i in range(12):
+        _one_match(cfg, sample_payload, match_id=f"m{i:02d}")
+    monkeypatch.setattr(resolve_mod, "TwitchClient",
+                        lambda *a, **k: _StubTwitch())
+
+    lock = threading.Lock()
+    seen = []
+
+    def record(conn, client, match, **kwargs):
+        with lock:
+            seen.append(threading.current_thread().name)
+
+    monkeypatch.setattr(resolve_mod, "resolve_match", record)
+    report = _overlapped(cfg, 12, record)
+
+    assert len(seen) == 12, "a match was resolved twice or not at all"
+    assert report.matches_checked == 12, "the merged report lost a match"
+    assert len({n for n in seen if n.startswith("match")}) == 2, (
+        "both workers should have taken matches")
+    from clipsvalorant import db
+    with db.session(cfg.db_path) as conn:
+        stamped = conn.execute(
+            "SELECT COUNT(*) AS n FROM match WHERE resolve_finished = 1"
+        ).fetchone()["n"]
+        tried = conn.execute(
+            "SELECT COUNT(*) AS n FROM match WHERE resolve_attempts = 1"
+        ).fetchone()["n"]
+    assert stamped == 12 and tried == 12, (
+        "every match should be attempted once and finished once")
+
+
+def test_one_match_failing_does_not_cost_the_others_when_they_overlap(
+        cfg, monkeypatch, sample_payload):
+    """The serial loop already promises this and the promise is easier to
+    break with a pool: an exception that escapes a worker kills that worker
+    and silently halves the scan, leaving the matches it would have taken
+    looking untouched rather than failed."""
+    import threading
+
+    import clipsvalorant.resolve as resolve_mod
+
+    for i in range(8):
+        _one_match(cfg, sample_payload, match_id=f"m{i:02d}")
+    monkeypatch.setattr(resolve_mod, "TwitchClient",
+                        lambda *a, **k: _StubTwitch())
+
+    lock = threading.Lock()
+    count = []
+
+    def sometimes(conn, client, match, **kwargs):
+        with lock:
+            count.append(1)
+            n = len(count)
+        if n % 3 == 0:
+            raise RuntimeError("this one will not resolve")
+
+    monkeypatch.setattr(resolve_mod, "resolve_match", sometimes)
+    report = _overlapped(cfg, 8, sometimes)
+
+    assert len(count) == 8, "a failure stopped the other worker"
+    assert len(report.errors) == 2, f"errors not collected: {report.errors}"
+    from clipsvalorant import db
+    with db.session(cfg.db_path) as conn:
+        tried = conn.execute(
+            "SELECT COUNT(*) AS n FROM match WHERE resolve_attempts = 1"
+        ).fetchone()["n"]
+        done = conn.execute(
+            "SELECT COUNT(*) AS n FROM match WHERE resolve_finished = 1"
+        ).fetchone()["n"]
+    assert tried == 8, "every match should carry its attempt"
+    assert done == 6, "a match that raised must not be stamped as finished"
+
+
+def test_a_single_watcher_still_runs_the_serial_loop(
+        cfg, monkeypatch, sample_payload):
+    """The deployed box grants one core, so `cpu.matches` gives it one
+    watcher and it must keep running the loop it has always run. This is the
+    property that lets the overlap be measured on a laptop without shipping
+    any of it to a host that cannot afford to be wrong."""
+    import clipsvalorant.resolve as resolve_mod
+
+    _one_match(cfg, sample_payload, match_id="only")
+    monkeypatch.setattr(resolve_mod, "TwitchClient",
+                        lambda *a, **k: _StubTwitch())
+
+    took = []
+    real = resolve_mod._resolve_serially
+
+    def spy(*a, **k):
+        took.append("serial")
+        return real(*a, **k)
+
+    monkeypatch.setattr(resolve_mod, "_resolve_serially", spy)
+    monkeypatch.setattr(resolve_mod, "_resolve_overlapped",
+                        lambda *a, **k: took.append("overlapped"))
+    monkeypatch.setattr(resolve_mod, "resolve_match",
+                        lambda *a, **k: None)
+    _overlapped(cfg, 1, None, watchers=1)
+
+    assert took == ["serial"], "one watcher must not take the overlapped path"
+
+
+def test_a_listing_two_matches_want_at_once_is_bought_once(cfg):
+    """Asked by one thread, `listings` could only find a listing in hand or
+    not. Asked by two, both can look before either stores, and the channel
+    is bought twice - a straight addition to the request count, which is the
+    budget a scan is actually up against. The second asker waits instead.
+
+    Staggered rather than synchronised on a barrier: the second ask has to
+    land while the first is still in flight, and that is the only timing
+    this needs. A barrier inside the fetch would deadlock the very waiting
+    it is meant to prove."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant import db
+
+    calls = []
+    lock = threading.Lock()
+    in_flight = threading.Event()
+
+    class _SlowTwitch:
+        def videos(self, channel_id, limit=100):
+            with lock:
+                calls.append(channel_id)
+            in_flight.set()
+            # Held open so the second ask arrives mid-fetch, which is
+            # precisely the window the guard exists to cover.
+            time.sleep(0.6)
+            return []
+
+    report = resolve_mod.ResolveReport()
+    lookups = resolve_mod.Lookups(_SlowTwitch(), report)
+
+    with db.session(cfg.db_path):
+        pass                      # the schema, once, before either thread
+
+    def ask():
+        # `db.connect`, not `db.session`: the overlapped loop opens its
+        # per-worker connections this way, and `session` runs the schema
+        # and a journal-mode pragma on every open, which is DDL two
+        # threads must not be doing at once.
+        conn = db.connect(cfg.db_path)
+        try:
+            return lookups.listings({"chan-1"}, conn, 0)
+        finally:
+            conn.commit()
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ask)
+        assert in_flight.wait(timeout=10), "the first fetch never started"
+        second = pool.submit(ask)
+        answers = [first.result(timeout=30), second.result(timeout=30)]
+
+    assert calls == ["chan-1"], f"the listing was bought {len(calls)} times"
+    assert all("chan-1" in a for a in answers), (
+        "the thread that waited came away with no answer")
+
+
+def test_a_name_two_matches_search_at_once_is_bought_once(cfg):
+    """The same hazard as the listing, in the other Layer-1 question. Two
+    matches a fortnight apart share most of a lobby, so two threads search
+    the same name constantly; unclaimed, both buy it. Measured on
+    `NJ SUPERSOLDIER#5193`, the two together were the whole 6.2% the request
+    count rose by when matches began overlapping.
+
+    The waiting thread has to come away with the answer, not an empty
+    dict: a name with no search makes no candidates, and a player with no
+    candidates is ruled out in silence."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import clipsvalorant.resolve as resolve_mod
+
+    calls = []
+    lock = threading.Lock()
+    in_flight = threading.Event()
+
+    class _SlowSearch:
+        def search_channels(self, name, limit=40):
+            with lock:
+                calls.append(name)
+            in_flight.set()
+            time.sleep(0.6)
+            return [{"id": "7", "broadcaster_login": "whoever"}]
+
+    lookups = resolve_mod.Lookups(_SlowSearch(), resolve_mod.ResolveReport())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(lookups.search, ["Someone"])
+        assert in_flight.wait(timeout=10), "the first search never started"
+        second = pool.submit(lookups.search, ["someone"])
+        answers = [first.result(timeout=30), second.result(timeout=30)]
+
+    assert len(calls) == 1, f"the name was searched {len(calls)} times"
+    assert all(a and list(a.values())[0] for a in answers), (
+        "the thread that waited came away with no candidates")
+
+
+def test_the_warmer_does_not_buy_a_listing_the_main_path_is_buying(cfg):
+    """`warm` is the second place a listing is bought and it had no claim,
+    so it raced the main path for every channel they shared - two threads'
+    worth of overlap with one match in flight and four with two. Measured
+    on `NJ SUPERSOLDIER#5193` over 40 matches: 747 listings against 658.
+
+    It skips rather than waits, because a warm is a hint; what it may not
+    do is spend a request on an answer already on its way."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant import db
+
+    calls = []
+    lock = threading.Lock()
+    in_flight = threading.Event()
+
+    class _SlowTwitch:
+        def videos(self, channel_id, limit=100):
+            with lock:
+                calls.append(channel_id)
+            in_flight.set()
+            time.sleep(0.6)
+            return []
+
+        def search_channels(self, name, limit=40):
+            return [{"id": "chan-1", "broadcaster_login": name,
+                     "display_name": name}]
+
+    report = resolve_mod.ResolveReport()
+    lookups = resolve_mod.Lookups(_SlowTwitch(), report,
+                                  db_path=cfg.db_path)
+
+    with db.session(cfg.db_path):
+        pass
+
+    def main_path():
+        conn = db.connect(cfg.db_path)
+        try:
+            return lookups.listings({"chan-1"}, conn, 0)
+        finally:
+            conn.commit()
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        asking = pool.submit(main_path)
+        assert in_flight.wait(timeout=10), "the first fetch never started"
+        warming = pool.submit(lookups.warm, ["chan-1"], 0, 0)
+        asking.result(timeout=30)
+        warming.result(timeout=30)
+
+    assert calls == ["chan-1"], (
+        f"the warmer bought a listing already in flight: {calls}")
+
+
+def test_a_claim_is_released_even_when_the_fetch_cannot_start(monkeypatch):
+    """A claim that outlives its fetch is worse than no claim at all. The
+    thread that wanted that channel waits out `LISTING_WAIT_S` and then
+    buys it anyway, so one failure costs half a minute per match for the
+    rest of the scan instead of one request.
+
+    Raised where the per-job `except` cannot see it, because that is the
+    failure the `finally` is for: a box with 952 MB that cannot start the
+    pool's threads leaves nothing to catch."""
+    import clipsvalorant.resolve as resolve_mod
+
+    class _NoThreads:
+        def __init__(self, *a, **k):
+            raise RuntimeError("cannot start a thread")
+
+    monkeypatch.setattr(resolve_mod, "ThreadPoolExecutor", _NoThreads)
+
+    class _Twitch:
+        def videos(self, channel_id, limit=100):
+            return []
+
+        def search_channels(self, name, limit=40):
+            return [{"id": "chan-1", "broadcaster_login": name,
+                     "display_name": name}]
+
+    lookups = resolve_mod.Lookups(_Twitch(), resolve_mod.ResolveReport())
+    with pytest.raises(RuntimeError):
+        lookups.search(["Someone"])
+    # A different name for the listing half, so a leaked search claim is
+    # seen by the assertion rather than by `warm`, which would wait for it.
+    lookups._searches["other"] = [
+        {"id": "chan-1", "broadcaster_login": "other",
+         "display_name": "other"}]
+    lookups.warm(["other"], 0, 0)     # swallows, because a warm is a hint
+
+    assert not lookups._searching, "a search claim outlived its fetch"
+    assert not lookups._listing_now, "a listing claim outlived its fetch"
+
+
+def test_an_answer_already_in_hand_is_never_waited_for(cfg):
+    """The wait is for a thread that is still buying, so it has to be
+    conditioned on what is still missing and not on what was asked for. A
+    channel both answered and claimed is a state the claim holder never
+    leaves - it stores and releases in the same breath - but one leaked
+    claim makes it, and a caller that waits on the claim then waits for a
+    notify that has already been sent. Found by leaking one: the caller
+    sat in `wait` past a three-minute timeout with the answer in the dict
+    beside it, which on the box is a scan that never finishes."""
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant import db
+
+    class _Twitch:
+        def videos(self, channel_id, limit=100):
+            raise AssertionError("asked for a listing already in hand")
+
+        def search_channels(self, name, limit=40):
+            raise AssertionError("asked for a search already in hand")
+
+    lookups = resolve_mod.Lookups(_Twitch(), resolve_mod.ResolveReport())
+    lookups._searches["someone"] = []
+    lookups._searching.add("someone")          # the leak
+    lookups._listings["chan-1"] = []
+    lookups._listing_now.add("chan-1")         # the leak
+
+    # The wait is replaced rather than timed. The failure is a wait that
+    # never ends, and a test that reproduces one hangs the suite instead of
+    # failing it; this way the wrong decision raises on the spot.
+    def _never(timeout=None):
+        raise AssertionError("waited for an answer already in hand")
+
+    lookups._lock.wait = _never
+
+    with db.session(cfg.db_path):
+        pass
+
+    assert lookups.search(["Someone"]) == {"Someone": []}
+    conn = db.connect(cfg.db_path)
+    try:
+        assert lookups.listings({"chan-1"}, conn, 0) == {"chan-1": []}
+    finally:
+        conn.commit()
+        conn.close()
+
+
+def test_overlapping_divides_the_readers_rather_than_adding_to_them(
+        monkeypatch, tmp_path):
+    """Over-asking onnxruntime is the one mistake in this codebase with a
+    measured price: 2.03s a frame against 19.39s. Matches that run together
+    must therefore split the width `cpu.readers` chose, never each take it,
+    so the total number of engines is the same however many are in flight."""
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant import cpu
+
+    monkeypatch.setattr(resolve_mod, "missing_tools", lambda: [])
+    built = []
+
+    class _Engine:
+        def __init__(self, threads=1):
+            built.append(threads)
+            self.available = True
+
+    monkeypatch.setattr(resolve_mod, "Reader", _Engine)
+    monkeypatch.setattr(resolve_mod, "FrameReader", lambda d: object())
+    monkeypatch.setattr(cpu, "readers", lambda: (4, 3))
+
+    built.clear()
+    one, why = resolve_mod.build_watchers(tmp_path, 1)
+    alone = len(built)
+
+    built.clear()
+    two, why = resolve_mod.build_watchers(tmp_path, 2)
+    shared = len(built)
+
+    assert alone == shared == 4, (
+        f"one match built {alone} engines, two built {shared}")
+    assert len(two) == 2 and all(len(w.spares) == 1 for w in two), (
+        "four engines across two matches should be two apiece")
+    assert len({id(w.frames) for w in two}) == 1, (
+        "the frame cache and its resolved playlists must stay shared")
+
+
+def test_a_match_waiting_on_another_listing_still_gets_the_answer(cfg):
+    """The dangerous half of sharing one fetch between two matches.
+
+    Buying the channel twice only costs a request. *Returning without it*
+    costs a streamer: a channel absent from this answer reads to the caller
+    as a channel with no broadcast, and a candidate with no broadcast is
+    ruled out without a word. So the asker that waits has to come away with
+    the listing itself, not merely avoid paying for it."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant import db
+    from clipsvalorant.twitch import Vod
+
+    calls = []
+    lock = threading.Lock()
+    in_flight = threading.Event()
+
+    def _vod(channel_id):
+        return Vod(id=f"v-{channel_id}", channel_id=channel_id, stream_id="s",
+                   title="", created_at="2026-01-01T00:00:00Z",
+                   created_epoch=1, duration_s=60,
+                   url="https://twitch.tv/videos/1")
+
+    class _SlowTwitch:
+        def videos(self, channel_id, limit=100):
+            with lock:
+                calls.append(channel_id)
+            if channel_id == "slow":
+                in_flight.set()
+                time.sleep(0.6)
+            return [_vod(channel_id)]
+
+    report = resolve_mod.ResolveReport()
+    lookups = resolve_mod.Lookups(_SlowTwitch(), report)
+
+    with db.session(cfg.db_path):
+        pass                      # the schema, once, before either thread
+
+    def ask(wanted):
+        conn = db.connect(cfg.db_path)
+        try:
+            return lookups.listings(set(wanted), conn, 0)
+        finally:
+            conn.commit()
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ask, ["slow"])
+        assert in_flight.wait(timeout=10), "the first fetch never started"
+        # Wants the one in flight *and* one of its own, which is the case
+        # that used to return early with only its own.
+        second = pool.submit(ask, ["slow", "mine"])
+        got_first = first.result(timeout=30)
+        got_second = second.result(timeout=30)
+
+    assert sorted(calls) == ["mine", "slow"], (
+        f"a listing was bought twice: {calls}")
+    assert "slow" in got_second, (
+        "the waiting match came away without the listing, which reads as "
+        "a channel that was not streaming")
+    assert "mine" in got_second and "slow" in got_first
+
+
+def test_no_write_transaction_is_held_across_a_frame_read(
+        cfg, sample_match, monkeypatch):
+    """The lock that stopped a two-wide scan dead on match 37 of 40.
+
+    `resolve_match` wrote the channels and the encounters and committed
+    none of it until the match was over, so the transaction spanned the
+    frame reading. One worker reading frames for ten seconds held the only
+    write lock SQLite grants for ten seconds, and the other worker's
+    bookkeeping sat out the whole busy timeout and raised
+    `database is locked`.
+
+    Pinned as a property of `resolve_match` rather than of the loop,
+    because that is where the fix is and because it holds for the serial
+    path too, where it simply costs nothing."""
+    import clipsvalorant.resolve as resolve_mod
+    from clipsvalorant.ingest import persist_match
+
+    me = sample_match.players[0]
+    with db.session(cfg.db_path) as conn:
+        persist_match(conn, sample_match, my_name=me.name, my_tag=me.tag,
+                      region=cfg.region)
+        conn.commit()
+
+    others = [p for p in sample_match.players if p.puuid != me.puuid]
+    start = int(sample_match.metadata.started_at.timestamp())
+    vods = {}
+    for i, p in enumerate(others[:3]):
+        cid = f"id-{p.name.lower()}"
+        vods[cid] = [Vod(id=f"v{i}", channel_id=cid, stream_id=None,
+                         title="valorant ranked", created_at="",
+                         created_epoch=start - 600, duration_s=7200, url="")]
+
+    watcher = _Watcher()
+    held = []
+    real_watch = resolve_mod.watch
+    conn = db.connect(cfg.db_path)
+    try:
+        def spy(*args, **kwargs):
+            held.append(conn.in_transaction)
+            return real_watch(*args, **kwargs)
+
+        monkeypatch.setattr(resolve_mod, "watch", spy)
+        resolve_mod.resolve_match(
+            conn, FakeTwitch(videos_for=vods), sample_match,
+            my_puuid=me.puuid, report=resolve_mod.ResolveReport(),
+            watcher=watcher, game_id=None,
+        )
+    finally:
+        conn.commit()
+        conn.close()
+
+    assert held, "no frame was read at all, so this would pass on anything"
+    assert not any(held), (
+        "a write transaction was open while frames were being read - a "
+        "second match in flight would wait out the busy timeout and raise")

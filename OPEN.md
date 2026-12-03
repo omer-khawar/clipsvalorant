@@ -211,6 +211,10 @@ is worst at guessing.
 
 ## 4. The five-minute budget meets the Twitch bucket
 
+> **Superseded in part, 2026-12-03.** The request count below has since more
+> than halved and the bucket is no longer what binds; section 12 has the
+> re-measurement. Everything here stands as what was true on 2026-11-22.
+
 **What was asked for:** a hundred matches for a name never scanned before, in
 under five minutes.
 
@@ -1109,3 +1113,69 @@ Three things to get right when this is built:
 Not attempted. The measurements above are all from `scratchpad` scripts
 (`rank_the_finds.py`, `coin_flip.py`, `hit_fields.py`) and no code in the
 repository has changed.
+
+## 12. Two matches at once, the hundred it was measured on, and where five minutes now stands
+
+Measured and shipped: resolving two matches at a time takes 20.2% off the
+resolve phase of a 40-match scan and buys no extra Twitch requests. The
+measurement, the eight arms and the two double-buys it exposed are in
+*Two matches at once* in the README. Two of the three things it left open
+have since been measured; the one that replaced them is the interesting one.
+
+**Settled: two is the right width.** Three and four were argued against from
+the reader division and are now measured against it, seven arms on
+`canezerra#0114`. A frame costs 2.22s at width 2, 2.71s at width 3 and 3.50s
+at width 4 — 58% more — because four watchers on this laptop hold one engine
+each where two hold two. Watch thread-time climbs 334s to 660s while the
+resolve phase falls 289s to 274s, so the extra parallelism is spent almost
+entirely on paying for slower frames. `cpu.MAX_MATCHES` stays at 2. The found
+set was identical at every width, 12 confirmed and 8 likely over the same 100
+matches, and so was the request count, which says the in-flight claims hold at
+four threads as well as two.
+
+**Settled: section 4's conclusion no longer follows.** That section priced a
+hundred fresh matches at 4,336 Twitch requests, which is 5.42 minutes of an
+800-point bucket before a frame is read, and concluded five minutes was
+arithmetically out of reach. Re-measured on 2026-12-03 it is **2,458-2,478
+requests, 3.10 minutes of budget**, and the HenrikDev quota sleep that cost
+73.0s costs 3.0s. The bucket is no longer what binds. Section 4's numbers
+stand as what was true on 2026-11-22 and should not be quoted as current.
+
+**Settled, and it was not an overlap: ingest was nine round trips in a row.**
+Instrumented rather than assumed, 74% of ingest is `_bulk_slices` — one
+`/v4/matches` call per map, eight or nine in a fortnight, bought one after
+another. They are independent, because the map filter is applied before the
+ten are counted, so a slice answers for its own map and nothing else. Bought
+together, the slices' own thread time against the wall says what the serial
+loop was paying: 101.56s against 41.79s on a slow HenrikDev minute, 17.25s
+against 3.21s on a quick one. Ingest falls from a mean of 29.6s to 19.9s, and
+to 5.6s and 7.2s on the arms where the API was healthy. HenrikDev was asked
+exactly 30 times in all nine arms, 12 in the front half, with no quota wait on
+any slice thread.
+
+Nothing was left worth overlapping with the resolve. What remains in front of
+it is the account lookup that corrects the region and one listing page — three
+round trips — and `IngestReport.complete` has to be answered before `web.py`
+can say what the scan is doing at all, so the caution this section used to
+carry is moot rather than discharged. The expensive half of ingest already
+runs concurrently with the resolve, and has since the deferred fetch was
+written.
+
+**Still open: resolve is 289s, and that is now the whole budget.** Two arms of
+three came in under five minutes, at 294.8s and 297.1s, and the third was
+344.4s on a minute when a HenrikDev call averaged 10.2s instead of 1.7s.
+Concurrency divides that latency and cannot remove it. So a hundred matches is
+about 295s when the API is healthy, which is a hair under rather than
+comfortably inside, and every remaining second is frames: 410 of them at 2.22s
+each of CPU. Going after that means reading fewer frames or reading them
+faster, and the first is an argument about evidence rather than about speed —
+*A frame budget may be reordered but not enlarged* in CLAUDE.md, and *Reading
+the rejections by hand* in the README, are where that argument lives.
+
+**Untouched: the deployed box.** `cpu.matches()` is capped at the reader width,
+so a host granted one core returns 1 and runs `_resolve_serially` — the old
+loop, unchanged. The arithmetic in *A whole scan on one core* stands: about 216
+frames for a hundred matches, about 25 minutes on the micro, and overlapping
+cannot change a number the throttle sets. Everything in this section is a
+laptop number, and the laptop reads a frame in 2.22s where the micro reads one
+in about 13s.

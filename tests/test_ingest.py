@@ -500,6 +500,110 @@ def test_a_map_the_slice_could_not_reach_still_costs_a_call(cfg, monkeypatch,
     assert report.stored == count, "every match in the window is still stored"
 
 
+def test_the_map_slices_are_bought_together(cfg, monkeypatch, sample_payload):
+    """A fortnight is spread over eight or nine maps and none of their slices
+    can answer for another - the filter is applied before the ten are
+    counted, so a slice returns matches on its own map and nothing else. They
+    were still bought one after another, which on `canezerra#0114` was 9.42s
+    of a 12.7s ingest on a quick run and about 38s of a 52.0s one, and ingest
+    is the whole of what keeps a hundred matches over five minutes.
+
+    Proved with a barrier rather than a clock: two calls have to be inside
+    the endpoint at the same moment, which is not a thing a serial loop can
+    do however fast it is. The barrier has a timeout so that a serial loop
+    fails this in two seconds instead of hanging the suite."""
+    import threading
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+
+    together = threading.Barrier(2, timeout=5.0)
+    reached = []
+
+    class _Concurrent(_Client):
+        quota_left = 30          # a window with room, so the burst is allowed
+
+        def recent_matches(self, *a, **k):
+            try:
+                together.wait()
+                reached.append(k.get("map_name"))
+            except threading.BrokenBarrierError:
+                pass
+            return super().recent_matches(*a, **k)
+
+    now = datetime.now(timezone.utc)
+    maps = ["Lotus", "Haven", "Lotus", "Haven"]
+    listed = _listing(now, [1, 2, 3, 4], maps)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, m)
+            for e, m in zip(listed, maps)]
+    client = _Concurrent(listed, bulk=bulk)
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
+
+    report = ingest(cfg, limit=20)
+
+    assert len(reached) == 2, (
+        "the two slices were never inside the endpoint at the same time")
+    assert report.slices == 2
+    assert report.in_bulk == 4
+    assert client.detail_calls == []
+
+
+def test_a_slice_burst_is_never_wider_than_the_window_allows(cfg):
+    """Hitting a rate limit is a bug, not a cost. `_wait_for_quota` paces by
+    reading what the key has left, so several threads can read the same
+    healthy number and all fire - which means the only safe burst is one no
+    wider than the points actually in hand, a point being what a slice
+    costs. A client that cannot say stays serial rather than guessing."""
+    from clipsvalorant.ingest import SLICE_WORKERS, _slice_width
+
+    class _Says:
+        def __init__(self, left):
+            self.quota_left = left
+
+    assert _slice_width(_Says(30), 9) == min(SLICE_WORKERS, 9)
+    assert _slice_width(_Says(3), 9) == 2, "two points left, two in flight"
+    assert _slice_width(_Says(1), 9) == 1
+    assert _slice_width(_Says(0), 9) == 1
+    assert _slice_width(_Says(None), 9) == 1, "nothing to count: stay serial"
+    assert _slice_width(object(), 9) == 1, "cannot say: stay serial"
+    assert _slice_width(_Says(30), 2) == 2, "never more threads than maps"
+
+
+def test_one_slice_failing_does_not_cost_the_others_when_bought_together(
+        cfg, monkeypatch, sample_payload):
+    """The serial loop caught `HenrikError` per map and let the rest through.
+    Buying them together must keep that: one map's slice raising has to leave
+    the other maps sliced and only its own matches falling back to a call
+    each, rather than raising out of the pool and costing the whole window."""
+    from datetime import datetime, timezone
+    from clipsvalorant.ingest import ingest
+    from clipsvalorant.henrik import HenrikError
+
+    class _OneBadMap(_Client):
+        quota_left = 30
+
+        def recent_matches(self, *a, **k):
+            if k.get("map_name") == "Haven":
+                self.bulk_calls.append((k.get("mode"), k.get("size"), "Haven"))
+                raise HenrikError("no bulk answer for Haven")
+            return super().recent_matches(*a, **k)
+
+    now = datetime.now(timezone.utc)
+    maps = ["Lotus", "Haven", "Lotus", "Haven"]
+    listed = _listing(now, [1, 2, 3, 4], maps)
+    bulk = [_bulk_match(sample_payload, e.meta.id, e.meta.started_at, m)
+            for e, m in zip(listed, maps)]
+    client = _OneBadMap(listed, bulk=bulk, details=bulk)
+    monkeypatch.setattr("clipsvalorant.ingest.HenrikClient", lambda *a, **k: client)
+
+    report = ingest(cfg, limit=20)
+
+    assert report.slices == 1, "only the map that answered counts as a slice"
+    assert report.in_bulk == 2, "Lotus was still sliced"
+    assert sorted(client.detail_calls) == ["m1", "m3"], (
+        "only Haven's matches fall back to a call each")
+    assert report.stored == 4, "every match in the window is still stored"
+
+
 def test_one_match_on_a_map_does_not_buy_a_slice(cfg, monkeypatch, sample_payload):
     """It is the same single call either way, and a point spent to save a
     point is a point spent."""

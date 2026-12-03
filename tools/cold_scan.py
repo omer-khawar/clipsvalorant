@@ -33,8 +33,9 @@ SECONDS: Counter = Counter()
 
 
 # Which thread a call ran on decides whether it is on the critical path at
-# all: the scan waits for the main thread and never waits for the warmer or
-# the vodder, so a second on one is not a second on the other.
+# all: the scan waits for the main thread and for a match worker, and never
+# waits for the warmer, the vodder or the clipper, so a second on one is not
+# a second on the other.
 def _where() -> str:
     name = threading.current_thread().name
     if name.startswith("warm"):
@@ -45,6 +46,18 @@ def _where() -> str:
         return "clipper"
     if name.startswith("ingest-rest"):
         return "ingest-rest"
+    # The slice threads ARE ingest: the main thread is inside
+    # `_bulk_slices` waiting for all of them, so their calls belong to the
+    # phase rather than to an anonymous pool.
+    if name.startswith("slice"):
+        return "slice"
+    # A match worker IS the critical path - the scan waits for it exactly as
+    # it waits for the main thread - so it must not be counted as an
+    # anonymous pool thread. Unnamed, a scan with matches overlapping
+    # reported one Twitch call on `main` and 2,304 on `pool`, which reads as
+    # a program that waits for nothing.
+    if name.startswith("match"):
+        return "match"
     if name == "MainThread":
         return "main"
     return "pool"
@@ -78,6 +91,14 @@ def install() -> None:
 
     # The shipped code's own stages, so a heavy match can be taken apart by
     # what it was doing rather than by which library it was inside.
+    # Ingest's own halves, because "ingest 52.0s" does not say which call to
+    # go after. The walk pages the listing; the slices are one HenrikDev call
+    # per map and there are eight or nine of them in a fortnight.
+    from clipsvalorant import ingest as ingest_mod
+    ingest_mod._list_window = timed("ingest_list", ingest_mod._list_window)
+    ingest_mod._bulk_slices = timed("ingest_bulk", ingest_mod._bulk_slices)
+    ingest_mod.persist_match = timed("ingest_store", ingest_mod.persist_match)
+
     resolve.gather_evidence = timed("stage_evidence", resolve.gather_evidence)
     resolve.clip_derived_candidates = timed(
         "stage_clip_candidates", resolve.clip_derived_candidates)

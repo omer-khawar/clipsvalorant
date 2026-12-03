@@ -1018,6 +1018,243 @@ name-resembling channel that was also being clipped". But it does mean the
 cost was buying a possibility rather than a result, and now it costs almost
 nothing.
 
+#### Two matches at once (2026-12-03)
+
+Every measurement above asks what a scan spends and tries to spend less. This
+one asks a different question: what is the machine doing while it spends it.
+
+Measured on `tonza#yxa`, 61 matches on the twelve-core laptop, the answer is
+mostly nothing. The median match costs **0.94s** and the slowest costs 26.0s;
+the slowest ten carry 61.3% of the scan and the slowest twenty carry 90.1%. Over
+a 289.1s wall, ffmpeg spent 302.6s and OCR 254.9s, which is **1.93 of twelve
+cores busy** — and those two are the expensive half of the program. A scan is
+one heavy match at a time with a long tail of cheap ones queued behind it, and
+the frame readers are idle for most of it.
+
+So the cheap matches can run beside the heavy one for free. Two at a time, not
+four: what gets divided is the reader width, not multiplied. `build_watchers`
+splits the width `cpu.readers` chose between the watchers and leaves the threads
+each engine gets alone, so a scan asks onnxruntime for exactly the same total
+whether it overlaps or not — the one mistake in this codebase with a measured
+price on it is over-asking, 2.03s a frame against 19.39s, and nothing here goes
+near it. `cpu.matches()` is capped at the reader width, so **a host granted one
+core resolves one match at a time and runs `_resolve_serially`, which is the old
+loop unchanged rather than merely equivalent.** None of this reaches the box.
+
+Measured on `NJ SUPERSOLDIER#5193`, 40 matches inside a fourteen-day window,
+four arms alternating one-wide and two-wide so that drift in Twitch's own
+latency falls on both. Each arm got its own account database, its own copy of
+one frozen `twitch.db` snapshot taken before this account had ever been scanned,
+and an **empty frame cache** — CLAUDE.md says why that last one is not optional.
+
+| | one-wide | two-wide | one-wide | two-wide |
+|---|---:|---:|---:|---:|
+| resolve | 291.8s | 231.1s | 288.0s | 231.6s |
+| wall | 399.9s | 260.3s | 301.8s | 285.1s |
+| ingest | 108.1s | 29.2s | 13.8s | 53.5s |
+| Twitch requests | 1,161 | 1,155 | 1,157 | 1,155 |
+| broadcast listings | 654 | 650 | 651 | 649 |
+| frames read | 151 | 147 | 147 | 147 |
+| found | 11/4/3 | 11/4/3 | 11/4/3 | 11/4/3 |
+
+The resolve phase is **20.2% faster** and the two arms do not overlap: the
+slower two-wide arm beat the faster one-wide arm by 56.3s. It reproduced on an
+earlier run of the same four arms, so over eight arms the one-wide resolve
+phase spans 288.0s to 292.2s and the two-wide spans 231.1s to 232.5s — two
+ranges four seconds wide with fifty-five seconds between them.
+
+The wall-clock column is the honest one to be careful with. Ingest is HenrikDev
+answering, it is not what changed, and it swamped one arm at 108.1s — which is
+why the gate was set on the resolve phase and on the slowest two-wide arm rather
+than on a pair of averages. On wall clock the arms still separate, 285.1s
+against 301.8s, but by less than the noise in a single ingest.
+
+Nothing was given up for it. The found set is identical in all eight arms
+measured — eleven confirmed, four likely, three unverified — over the same 40
+matches, with no match failing and no row dropped. Frames went down rather than
+up, because the several-at-a-time reader speculates less when its width is
+divided: 18 frames "read beside them and not needed" became 7.
+
+##### The request count is the part that nearly broke
+
+The first run of this was 26.7% faster and bought **6.2% more Twitch requests**,
+which is a fail: hitting the bucket is a bug, not a cost. Almost all of it was
+broadcast listings, 747 against 658, and the cause was that `Lookups` guarded
+one of the two places a listing is bought and not the other. `Lookups.warm`
+looked for what it needed, went to Twitch, and stored the answer — with nothing
+held in between, so the main path could look in that gap and buy the same
+channel. One match in flight races it through two threads; two matches race it
+through four. `Lookups.search` was worse: it had no lock at all, and had been
+reading and mutating one dict from the warmer and the main thread since the
+warmer was written.
+
+Both now claim what they are fetching and release it from a `finally`. The main
+path **waits** for the other thread, because a channel missing from the answer
+reads as a channel with no broadcast and a candidate with no broadcast is ruled
+out in silence; `warm` **skips**, because a warm is only a hint. With the claims
+in, listings are 650 against 652 and the whole request count is flat.
+
+Fixing it exposed a third thing worth writing down, because it is the kind of
+bug that makes a scan hang rather than fail. A caller could wait for an answer
+it already had: a key both answered and claimed is a state the claim holder
+never leaves — it stores and releases in the same breath — but one leaked claim
+produces it, and the wait is then for a notification already sent. Leaked on
+purpose, the caller sat in `wait` past a three-minute timeout with the answer in
+the dict beside it. Both waiters now test what is still missing rather than what
+was asked for.
+
+The matches themselves needed one more thing: each worker's connection commits
+as it writes. A match's writes are spread over its whole length, so one
+transaction per match is SQLite's single write lock held across every Twitch
+call and every frame read inside it — four of forty matches died of `database is
+locked` before that changed. It is affordable because the writes are small: 61
+matches of `tonza#yxa` wrote 5,994 rows in 0.44s of a 289.1s scan, and 3,000
+upserts into a WAL database cost 0.01s in one transaction against 0.32s in three
+thousand.
+
+##### What this does not do
+
+It does not help the deployed box, and it is not meant to. `cpu.matches()`
+returns 1 on a host that grants one core, so the micro runs exactly the loop it
+ran yesterday, and the arithmetic in *A whole scan on one core* is untouched: a
+hundred matches is about 216 frames, about 25 minutes up there, and no amount of
+overlapping changes a number set by the throttle. This is 20% off the phase that
+dominates a scan on a machine with cores to spare — which is the laptop, and
+whatever replaces the micro.
+
+#### A hundred matches, measured rather than projected (2026-12-03)
+
+Every hundred-match figure in this repository was taken on 2026-11-22, three
+commits ago, and the question it was asked to answer — *is a fresh hundred
+under five minutes* — had been projected since. So it was taken again.
+
+`canezerra#0114`, off the NA leaderboard, no database on this machine, so
+genuinely never seen. Its most recent hundred matches span **8.9 days**, all
+inside the fortnight, and HenrikDev's listing came back full at its 100 cap,
+so there are more below: this is a hundred matches that all still have live
+VOD retention, which is the harder case and not the easier one. Competitive
+64, Deathmatch 18, Custom 14, Team Deathmatch 4, as the account really is.
+Seven arms, each with a fresh account database, an **empty frame cache**, and
+its own copy of one frozen shared `twitch.db` — 45,216 channels, 22,476 bios,
+7,891 listings, 7,598 no-archive notes.
+
+**The Twitch bucket is no longer what binds, and that was the whole of the
+old argument.** OPEN.md section 4 priced a hundred matches at 4,336 requests,
+which is 5.42 minutes of an 800-point-a-minute bucket before a single frame is
+read, and concluded five minutes was arithmetically out of reach. It is now
+**2,458–2,478 requests, 3.10 minutes of budget**, and the HenrikDev quota
+sleep that cost 73.0s costs 3.0s. The listing cache and the no-archive cache
+did that, not anything here.
+
+| | 2026-11-22, `aliii#2008` | 2026-12-03, `canezerra#0114` |
+|---|---:|---:|
+| matches | 96 | 100 |
+| wall clock | 531.0s | 298.0–370.0s, mean **326.6s** |
+| Twitch requests | 4,336 | 2,458–2,478 |
+| Twitch budget needed | 5.42 min | **3.10 min** |
+| HenrikDev quota sleep | 73.0s | 3.0s |
+
+**One arm in five came in under five minutes.** So the honest answer to *is a
+fresh hundred consistently under five minutes on this laptop* is no, and it
+misses by 26.6s on average rather than by minutes.
+
+**The miss is all ingest, and resolve is almost deterministic.** Over five
+arms at the shipping width, ingest ranged 8.7s to 52.0s — a 43.4s spread, and
+it is twelve HenrikDev calls, so it is their server and not this code. Resolve
+over the four arms that read 404–412 frames was **287.6s with a 4.8s spread**.
+The fifth arm read 452 frames and took 317.9s, which prices an extra frame at
+0.71s of resolve and says the remaining variance is *how many frames there
+were*, not how fast they were read.
+
+So wall clock is 288s plus whatever HenrikDev takes, and five minutes needs
+ingest under about twelve seconds. **Ingest and resolve are sequential phases,
+and nothing about the first hundred matches requires the last ten to have been
+listed.** That is the gap, and it is the same shape as the one *Two matches
+at once* above closed: dead time sitting next to work.
+
+##### Two matches is the right number, and now it is measured
+
+`cpu.MAX_MATCHES = 2` was argued from the reader division and not measured
+against three and four. Measured, on the same account and the same hundred:
+
+| | frames | OCR a frame | ffmpeg a frame | total a frame | resolve |
+|---|---:|---:|---:|---:|---:|
+| width 2 | 410 | 1.25s | 0.97s | **2.22s** | 289.3s |
+| width 3 | 423 | 1.51s | 1.20s | 2.71s | 288.1s |
+| width 4 | 409 | 1.94s | 1.56s | **3.50s** | 274.2s |
+
+A frame costs **58% more** at width 4, because four watchers on a twelve-core
+laptop hold one engine each where two hold two. Watch thread-time climbs from
+334s to 660s while the resolve phase falls 289s to 274s: the extra parallelism
+is spent almost entirely on paying for slower frames. Per-frame cost is a
+ratio inside one run, so unlike the wall clock it does not depend on the
+noise — and the wall clock cannot settle this, because the two width-2 arms
+are 72s apart on their own and a 15s effect inside a 72s spread is the mistake
+*Hold the frames still* was written about.
+
+The found set was **identical in all seven arms** — 12 confirmed, 8 likely, 2
+unverified over the same 100 matches — with no match failing and no lock
+contention at any width. So is the request count, 2,458 to 2,478, which says
+the in-flight claims hold at four threads as well as at two.
+
+##### Buying the map slices together, which is where ingest actually went
+
+*A hundred matches* above leaves the gap as ingest, and ingest looked like a
+thing to hide behind the resolve. Instrumented rather than assumed, it is not.
+Ingest is twelve HenrikDev calls and they divide like this, measured on the
+arm that took 12.7s:
+
+| | calls | seconds |
+|---|---:|---:|
+| `_bulk_slices` — one `/v4/matches` per map | 9 | **9.42s** |
+| `_list_window` — the listing walk | 1 | 1.26s |
+| `persist_match` — local, no calls | 118 | 0.67s |
+| the account lookup that corrects the region | 1 | ~1.3s |
+
+So **74% of ingest is the map slices, and they were bought one after
+another.** None of them can answer for another: the map filter is applied
+before the ten are counted, so a slice returns matches on its own map and no
+other map's ids can arrive from somebody else's call. There was never an
+order to keep — nine round trips were taken in series because nobody had
+counted them.
+
+Bought together, three arms against the six above, and the instrument is the
+slices' own thread time, because that is exactly what the serial loop paid:
+
+| | calls | thread time | wall | |
+|---|---:|---:|---:|---:|
+| a slow minute at HenrikDev | 10 | 101.56s | **41.79s** | 2.4x |
+| a quick one | 10 | 17.25s | **3.21s** | 5.4x |
+| another quick one | 10 | 23.18s | **4.75s** | 4.9x |
+
+Ingest falls from a mean of 29.6s over six arms to 19.9s over three, and
+**5.6s and 7.2s on the two arms where HenrikDev was healthy**. The slow arm
+is worth keeping in view rather than discarding: a call averaged 10.2s there
+against 1.7s, and concurrency divides that latency without removing it, so a
+bad minute at HenrikDev still costs 41.8s of ingest.
+
+Nothing else moved, which is the gate this had to pass. **HenrikDev was asked
+exactly 30 times in all nine arms and 12 times in the front half**, so the
+concurrency changed when the calls happen and never how many; the slice
+threads waited on the quota for 0.00s in every arm; Twitch stayed at
+2,457-2,478 requests; and the found set is 12 confirmed, 8 likely and 2
+unverified in all nine. The resolve phase is 292.2s against 292.0s, which is
+the same number twice, as it should be — nothing here touches it.
+
+The width is bounded by the window rather than fixed. `_wait_for_quota` paces
+by reading what the key has left, so several threads can read the same
+healthy number and all fire; one point a slice means a burst no wider than
+the points in hand cannot overshoot however the reads interleave. Hitting a
+rate limit is a bug and not a cost, and a client that cannot say what it has
+left stays serial rather than guessing.
+
+**Where that leaves the five minutes.** Two arms of three came in under, at
+294.8s and 297.1s, and the third was 344.4s on that bad HenrikDev minute. A
+hundred matches is now about 295s when the API is healthy, which is a hair
+under the budget rather than comfortably inside it, and the 289s of it that
+is resolve is untouched. Ingest is no longer the thing to go after; frames
+are, and that is a different argument because every frame is evidence.
+
 ### How a streamer is confirmed, and the two ways to get it wrong
 
 Finding the channel is the easy half. Proving it is the right person is the whole
