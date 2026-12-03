@@ -1197,6 +1197,64 @@ unverified over the same 100 matches — with no match failing and no lock
 contention at any width. So is the request count, 2,458 to 2,478, which says
 the in-flight claims hold at four threads as well as at two.
 
+##### Buying the map slices together, which is where ingest actually went
+
+*A hundred matches* above leaves the gap as ingest, and ingest looked like a
+thing to hide behind the resolve. Instrumented rather than assumed, it is not.
+Ingest is twelve HenrikDev calls and they divide like this, measured on the
+arm that took 12.7s:
+
+| | calls | seconds |
+|---|---:|---:|
+| `_bulk_slices` — one `/v4/matches` per map | 9 | **9.42s** |
+| `_list_window` — the listing walk | 1 | 1.26s |
+| `persist_match` — local, no calls | 118 | 0.67s |
+| the account lookup that corrects the region | 1 | ~1.3s |
+
+So **74% of ingest is the map slices, and they were bought one after
+another.** None of them can answer for another: the map filter is applied
+before the ten are counted, so a slice returns matches on its own map and no
+other map's ids can arrive from somebody else's call. There was never an
+order to keep — nine round trips were taken in series because nobody had
+counted them.
+
+Bought together, three arms against the six above, and the instrument is the
+slices' own thread time, because that is exactly what the serial loop paid:
+
+| | calls | thread time | wall | |
+|---|---:|---:|---:|---:|
+| a slow minute at HenrikDev | 10 | 101.56s | **41.79s** | 2.4x |
+| a quick one | 10 | 17.25s | **3.21s** | 5.4x |
+| another quick one | 10 | 23.18s | **4.75s** | 4.9x |
+
+Ingest falls from a mean of 29.6s over six arms to 19.9s over three, and
+**5.6s and 7.2s on the two arms where HenrikDev was healthy**. The slow arm
+is worth keeping in view rather than discarding: a call averaged 10.2s there
+against 1.7s, and concurrency divides that latency without removing it, so a
+bad minute at HenrikDev still costs 41.8s of ingest.
+
+Nothing else moved, which is the gate this had to pass. **HenrikDev was asked
+exactly 30 times in all nine arms and 12 times in the front half**, so the
+concurrency changed when the calls happen and never how many; the slice
+threads waited on the quota for 0.00s in every arm; Twitch stayed at
+2,457-2,478 requests; and the found set is 12 confirmed, 8 likely and 2
+unverified in all nine. The resolve phase is 292.2s against 292.0s, which is
+the same number twice, as it should be — nothing here touches it.
+
+The width is bounded by the window rather than fixed. `_wait_for_quota` paces
+by reading what the key has left, so several threads can read the same
+healthy number and all fire; one point a slice means a burst no wider than
+the points in hand cannot overshoot however the reads interleave. Hitting a
+rate limit is a bug and not a cost, and a client that cannot say what it has
+left stays serial rather than guessing.
+
+**Where that leaves the five minutes.** Two arms of three came in under, at
+294.8s and 297.1s, and the third was 344.4s on that bad HenrikDev minute. A
+hundred matches is now about 295s when the API is healthy, which is a hair
+under the budget rather than comfortably inside it, and the 289s of it that
+is resolve is untouched. Ingest is no longer the thing to go after; frames
+are, and that is a different argument because every frame is evidence.
+
 ### How a streamer is confirmed, and the two ways to get it wrong
 
 Finding the channel is the easy half. Proving it is the right person is the whole

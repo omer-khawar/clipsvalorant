@@ -10,13 +10,15 @@ import json
 import logging
 import sqlite3
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import timezone
 
 from clipsvalorant import db
 from clipsvalorant.cancel import CancelToken, NullToken
 from clipsvalorant.config import Config
-from clipsvalorant.henrik import BULK_SIZE, HenrikClient, HenrikError
+from clipsvalorant.henrik import (BULK_SIZE, RESERVE, HenrikClient,
+                                  HenrikError)
 from clipsvalorant.kills import find_highlights, is_player
 from clipsvalorant.models import Match
 
@@ -30,6 +32,15 @@ PAGE_SIZE = 100
 # Purely a guard against a `page` parameter that silently does nothing. The
 # real stop conditions are the window, the end of the history, and `limit`.
 MAX_PAGES = 12
+
+# How many map slices to buy at once. A fortnight is spread over eight or
+# nine maps and they were bought one after another, which is eight or nine
+# round trips taken in series for no reason: measured on `canezerra#0114`,
+# they were 9.42s of a 12.7s ingest on a quick run and about 38s of a 52.0s
+# one. Bounded by what the window has left rather than fixed, because a point
+# a slice means a burst wider than the points in hand is the rate limit, and
+# hitting one is a bug rather than a cost.
+SLICE_WORKERS = 8
 
 
 @dataclass
@@ -140,6 +151,11 @@ def _bulk_slices(
     What a slice cannot reach is the eleventh match on one map inside the
     window. Those simply stay missing from the answer and the caller fetches
     them one at a time, exactly as before.
+
+    The slices are bought together because none of them can answer for
+    another: the map filter is applied before the ten are counted, so a
+    slice returns matches on its own map and nothing else, and no map's ids
+    can arrive from somebody else's call. There was never an order to keep.
     """
     by_map: dict[str, list[str]] = {}
     for entry in wanted:
@@ -152,33 +168,65 @@ def _bulk_slices(
 
     need = {e.meta.id for e in wanted}
     out: dict[str, Match] = {}
-    # Busiest map first: if anything stops the walk early, the call that
-    # bought the most matches has already been made.
-    for map_name, ids in sorted(by_map.items(), key=lambda kv: -len(kv[1])):
-        if len(ids) < 2:
-            continue
-        if all(mid in out for mid in ids):
-            continue
+    # Busiest map first, so that a cancel or a thin window leaves the call
+    # that would have bought the most matches already made.
+    maps = [name for name, ids in
+            sorted(by_map.items(), key=lambda kv: -len(kv[1]))
+            if len(ids) >= 2]
+    if not maps:
+        report.in_bulk = 0
+        return out
+
+    def buy(map_name: str):
         cancel.check()
-        try:
-            batch = client.recent_matches(
-                cfg.riot_name, cfg.riot_tag, cfg.region,
-                mode=mode, size=BULK_SIZE, map_name=map_name,
-            )
-        except HenrikError as exc:
-            # Not an error: every match this would have covered falls back to
-            # a call of its own, which is what the whole window used to cost.
-            log.info("No bulk answer for %s; those matches cost a call each (%s)",
-                     map_name, exc)
-            continue
-        report.slices += 1
-        for match in batch:
-            mid = match.metadata.match_id
-            if mid in need:
-                out[mid] = match
+        return client.recent_matches(
+            cfg.riot_name, cfg.riot_tag, cfg.region,
+            mode=mode, size=BULK_SIZE, map_name=map_name,
+        )
+
+    cancel.check()
+    with ThreadPoolExecutor(max_workers=_slice_width(client, len(maps)),
+                            thread_name_prefix="slice") as pool:
+        jobs = {pool.submit(buy, name): name for name in maps}
+        # Counted here rather than in the worker: `report.slices += 1` is a
+        # load and a store with a thread switch available between them, and
+        # the counts are how this project argues.
+        for job, map_name in jobs.items():
+            try:
+                batch = job.result()
+            except HenrikError as exc:
+                # Not an error: every match this would have covered falls
+                # back to a call of its own, which is what the whole window
+                # used to cost.
+                log.info(
+                    "No bulk answer for %s; those matches cost a call each (%s)",
+                    map_name, exc)
+                continue
+            report.slices += 1
+            for match in batch:
+                mid = match.metadata.match_id
+                if mid in need:
+                    out[mid] = match
 
     report.in_bulk = len(out)
     return out
+
+
+def _slice_width(client, maps: int) -> int:
+    """How many slices may be in flight without overshooting the window.
+
+    `_wait_for_quota` paces by reading what the key has left, so several
+    threads can read the same healthy number and all fire. One point a
+    slice, so a burst no wider than the points actually in hand cannot
+    overshoot it however the reads interleave. By the time this is called
+    the account lookup and the listing walk have both answered, so there is
+    a real number to work from; with none - a client nobody has called yet,
+    or one that cannot say - this stays serial rather than guessing.
+    """
+    left = getattr(client, "quota_left", None)
+    if left is None:
+        return 1
+    return max(1, min(SLICE_WORKERS, maps, left - RESERVE))
 
 
 def _list_window(

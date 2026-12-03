@@ -1114,7 +1114,7 @@ Not attempted. The measurements above are all from `scratchpad` scripts
 (`rank_the_finds.py`, `coin_flip.py`, `hit_fields.py`) and no code in the
 repository has changed.
 
-## 12. Two matches at once, and what the hundred then said
+## 12. Two matches at once, the hundred it was measured on, and where five minutes now stands
 
 Measured and shipped: resolving two matches at a time takes 20.2% off the
 resolve phase of a 40-match scan and buys no extra Twitch requests. The
@@ -1141,32 +1141,36 @@ requests, 3.10 minutes of budget**, and the HenrikDev quota sleep that cost
 73.0s costs 3.0s. The bucket is no longer what binds. Section 4's numbers
 stand as what was true on 2026-11-22 and should not be quoted as current.
 
-**Still open, and now the whole of the gap: ingest and resolve are sequential.**
-A hundred matches is 326.6s on average over five arms at the shipping width,
-298.0s to 370.0s, and **one arm in five came in under five minutes**. The miss
-is 26.6s on average. All of the variance is ingest: 8.7s to 52.0s over those
-five arms, a 43.4s spread, and it is twelve HenrikDev calls, so it is their
-server rather than this code. Resolve, over the four arms that read 404-412
-frames, was **287.6s with a 4.8s spread**; the fifth read 452 frames and took
-317.9s, which prices an extra frame at 0.71s and says the rest of the spread
-is how many frames there were, not how fast they were read.
+**Settled, and it was not an overlap: ingest was nine round trips in a row.**
+Instrumented rather than assumed, 74% of ingest is `_bulk_slices` — one
+`/v4/matches` call per map, eight or nine in a fortnight, bought one after
+another. They are independent, because the map filter is applied before the
+ten are counted, so a slice answers for its own map and nothing else. Bought
+together, the slices' own thread time against the wall says what the serial
+loop was paying: 101.56s against 41.79s on a slow HenrikDev minute, 17.25s
+against 3.21s on a quick one. Ingest falls from a mean of 29.6s to 19.9s, and
+to 5.6s and 7.2s on the arms where the API was healthy. HenrikDev was asked
+exactly 30 times in all nine arms, 12 in the front half, with no quota wait on
+any slice thread.
 
-So wall clock is 288s plus whatever HenrikDev takes, and five minutes needs
-ingest under about twelve seconds. Nothing about resolving the first ten
-matches requires the last ten to have been listed: `_bulk_head` already
-returns ten whole matches for one point, and the resolve loop already hands
-rows out one at a time rather than iterating them in place. The shape of the fix is the same one that worked here —
-dead time next to work — and the thing to measure is whether starting the
-resolve on the first batch while the rest are still being fetched turns a mean
-of 326.6s into a mean near 288s.
+Nothing was left worth overlapping with the resolve. What remains in front of
+it is the account lookup that corrects the region and one listing page — three
+round trips — and `IngestReport.complete` has to be answered before `web.py`
+can say what the scan is doing at all, so the caution this section used to
+carry is moot rather than discharged. The expensive half of ingest already
+runs concurrently with the resolve, and has since the deferred fetch was
+written.
 
-Two cautions for whoever does it. The scan's own report says what it covered,
-and a resolve that starts before the listing walk is finished must not be able
-to report on a subset as though it were the window — `IngestReport.complete`
-is what carries that and it would now be answered after the fact. And the
-match order matters: resolve currently sees the whole window and can be told
-what to do first, so a version that eats the listing in arrival order gives up
-whatever that ordering was worth.
+**Still open: resolve is 289s, and that is now the whole budget.** Two arms of
+three came in under five minutes, at 294.8s and 297.1s, and the third was
+344.4s on a minute when a HenrikDev call averaged 10.2s instead of 1.7s.
+Concurrency divides that latency and cannot remove it. So a hundred matches is
+about 295s when the API is healthy, which is a hair under rather than
+comfortably inside, and every remaining second is frames: 410 of them at 2.22s
+each of CPU. Going after that means reading fewer frames or reading them
+faster, and the first is an argument about evidence rather than about speed —
+*A frame budget may be reordered but not enlarged* in CLAUDE.md, and *Reading
+the rejections by hand* in the README, are where that argument lives.
 
 **Untouched: the deployed box.** `cpu.matches()` is capped at the reader width,
 so a host granted one core returns 1 and runs `_resolve_serially` — the old
