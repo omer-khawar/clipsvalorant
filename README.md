@@ -1018,6 +1018,110 @@ name-resembling channel that was also being clipped". But it does mean the
 cost was buying a possibility rather than a result, and now it costs almost
 nothing.
 
+#### Two matches at once (2026-12-03)
+
+Every measurement above asks what a scan spends and tries to spend less. This
+one asks a different question: what is the machine doing while it spends it.
+
+Measured on `tonza#yxa`, 61 matches on the twelve-core laptop, the answer is
+mostly nothing. The median match costs **0.94s** and the slowest costs 26.0s;
+the slowest ten carry 61.3% of the scan and the slowest twenty carry 90.1%. Over
+a 289.1s wall, ffmpeg spent 302.6s and OCR 254.9s, which is **1.93 of twelve
+cores busy** — and those two are the expensive half of the program. A scan is
+one heavy match at a time with a long tail of cheap ones queued behind it, and
+the frame readers are idle for most of it.
+
+So the cheap matches can run beside the heavy one for free. Two at a time, not
+four: what gets divided is the reader width, not multiplied. `build_watchers`
+splits the width `cpu.readers` chose between the watchers and leaves the threads
+each engine gets alone, so a scan asks onnxruntime for exactly the same total
+whether it overlaps or not — the one mistake in this codebase with a measured
+price on it is over-asking, 2.03s a frame against 19.39s, and nothing here goes
+near it. `cpu.matches()` is capped at the reader width, so **a host granted one
+core resolves one match at a time and runs `_resolve_serially`, which is the old
+loop unchanged rather than merely equivalent.** None of this reaches the box.
+
+Measured on `NJ SUPERSOLDIER#5193`, 40 matches inside a fourteen-day window,
+four arms alternating one-wide and two-wide so that drift in Twitch's own
+latency falls on both. Each arm got its own account database, its own copy of
+one frozen `twitch.db` snapshot taken before this account had ever been scanned,
+and an **empty frame cache** — CLAUDE.md says why that last one is not optional.
+
+| | one-wide | two-wide | one-wide | two-wide |
+|---|---:|---:|---:|---:|
+| resolve | 291.8s | 231.1s | 288.0s | 231.6s |
+| wall | 399.9s | 260.3s | 301.8s | 285.1s |
+| ingest | 108.1s | 29.2s | 13.8s | 53.5s |
+| Twitch requests | 1,161 | 1,155 | 1,157 | 1,155 |
+| broadcast listings | 654 | 650 | 651 | 649 |
+| frames read | 151 | 147 | 147 | 147 |
+| found | 11/4/3 | 11/4/3 | 11/4/3 | 11/4/3 |
+
+The resolve phase is **20.2% faster** and the two arms do not overlap: the
+slower two-wide arm beat the faster one-wide arm by 56.3s. It reproduced on an
+earlier run of the same four arms, so over eight arms the one-wide resolve
+phase spans 288.0s to 292.2s and the two-wide spans 231.1s to 232.5s — two
+ranges four seconds wide with fifty-five seconds between them.
+
+The wall-clock column is the honest one to be careful with. Ingest is HenrikDev
+answering, it is not what changed, and it swamped one arm at 108.1s — which is
+why the gate was set on the resolve phase and on the slowest two-wide arm rather
+than on a pair of averages. On wall clock the arms still separate, 285.1s
+against 301.8s, but by less than the noise in a single ingest.
+
+Nothing was given up for it. The found set is identical in all eight arms
+measured — eleven confirmed, four likely, three unverified — over the same 40
+matches, with no match failing and no row dropped. Frames went down rather than
+up, because the several-at-a-time reader speculates less when its width is
+divided: 18 frames "read beside them and not needed" became 7.
+
+##### The request count is the part that nearly broke
+
+The first run of this was 26.7% faster and bought **6.2% more Twitch requests**,
+which is a fail: hitting the bucket is a bug, not a cost. Almost all of it was
+broadcast listings, 747 against 658, and the cause was that `Lookups` guarded
+one of the two places a listing is bought and not the other. `Lookups.warm`
+looked for what it needed, went to Twitch, and stored the answer — with nothing
+held in between, so the main path could look in that gap and buy the same
+channel. One match in flight races it through two threads; two matches race it
+through four. `Lookups.search` was worse: it had no lock at all, and had been
+reading and mutating one dict from the warmer and the main thread since the
+warmer was written.
+
+Both now claim what they are fetching and release it from a `finally`. The main
+path **waits** for the other thread, because a channel missing from the answer
+reads as a channel with no broadcast and a candidate with no broadcast is ruled
+out in silence; `warm` **skips**, because a warm is only a hint. With the claims
+in, listings are 650 against 652 and the whole request count is flat.
+
+Fixing it exposed a third thing worth writing down, because it is the kind of
+bug that makes a scan hang rather than fail. A caller could wait for an answer
+it already had: a key both answered and claimed is a state the claim holder
+never leaves — it stores and releases in the same breath — but one leaked claim
+produces it, and the wait is then for a notification already sent. Leaked on
+purpose, the caller sat in `wait` past a three-minute timeout with the answer in
+the dict beside it. Both waiters now test what is still missing rather than what
+was asked for.
+
+The matches themselves needed one more thing: each worker's connection commits
+as it writes. A match's writes are spread over its whole length, so one
+transaction per match is SQLite's single write lock held across every Twitch
+call and every frame read inside it — four of forty matches died of `database is
+locked` before that changed. It is affordable because the writes are small: 61
+matches of `tonza#yxa` wrote 5,994 rows in 0.44s of a 289.1s scan, and 3,000
+upserts into a WAL database cost 0.01s in one transaction against 0.32s in three
+thousand.
+
+##### What this does not do
+
+It does not help the deployed box, and it is not meant to. `cpu.matches()`
+returns 1 on a host that grants one core, so the micro runs exactly the loop it
+ran yesterday, and the arithmetic in *A whole scan on one core* is untouched: a
+hundred matches is about 216 frames, about 25 minutes up there, and no amount of
+overlapping changes a number set by the throttle. This is 20% off the phase that
+dominates a scan on a machine with cores to spare — which is the laptop, and
+whatever replaces the micro.
+
 ### How a streamer is confirmed, and the two ways to get it wrong
 
 Finding the channel is the easy half. Proving it is the right person is the whole

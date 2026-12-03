@@ -1109,3 +1109,38 @@ Three things to get right when this is built:
 Not attempted. The measurements above are all from `scratchpad` scripts
 (`rank_the_finds.py`, `coin_flip.py`, `hit_fields.py`) and no code in the
 repository has changed.
+
+## 12. Two matches at once, and the three things it leaves open
+
+Measured and shipped: resolving two matches at a time takes 20.2% off the
+resolve phase of a 40-match scan and buys no extra Twitch requests. The
+measurement, the eight arms and the two double-buys it exposed are in
+*Two matches at once* in the README. Three things it did not settle.
+
+**Whether two is the right number.** `cpu.MAX_MATCHES = 2` was argued, not
+measured. The argument is that the reader width is divided rather than
+multiplied, so four matches on this laptop would be four watchers holding one
+engine each - which is *Reading a frame is cheap. Being lied to about the
+cores is not* read backwards, the engines no longer helping each other inside
+a candidate while four different VODs are waited on. That is a reason to
+expect three and four to be worse, and it is not a measurement that they are.
+The arms to run are `CLIPS_MATCHES=3` and `=4` against `=2` on the same
+account, same harness, empty frame cache each time.
+
+**It does nothing for the deployed box, by construction.** `cpu.matches()` is
+capped at the reader width, so a host granted one core returns 1 and runs
+`_resolve_serially` - the old loop, unchanged. The arithmetic in *A whole scan
+on one core* stands untouched: about 216 frames for a hundred matches, about
+25 minutes on the micro, and overlapping cannot change a number the throttle
+sets. What this is worth is worth something only on a host with cores to
+spare, which today means the laptop and whatever replaces the micro.
+
+**The hundred-match number is stale.** Every full hundred-match measurement
+in this file predates `65af892` (the clip pool bought a match ahead) and
+`dd3501f` (the roster gate), and now this as well. Section 4's 531.0s and
+4,336 requests were taken on 2026-11-22 against `aliii#2008` and should not
+be quoted as current - the 40-match scans here make 1,155 requests, which if
+it scales is less than half of what section 4 priced the bucket at. Nobody has
+re-taken the hundred-match figure on current code, and until somebody does,
+*how close is a fresh hundred to five minutes* has no answer that was observed
+rather than projected.

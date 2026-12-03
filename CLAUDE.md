@@ -194,6 +194,34 @@ eighty cached bios out of a hundred still cost the same one request. The
 listings were 80% of the requests and nobody had looked. Before calling
 something the bottleneck, count the calls.
 
+**A listing is bought in two places and a name search in two places.**
+`Lookups.listings` and `Lookups.warm` both call `twitch.videos`; `Lookups.search`
+is called by the main path and by the warmer. Each pair is one question asked
+from two threads, so each needs the channel or the name *held* between the look
+and the answer, not merely memoised after it. `warm` had no claim and `search`
+had no lock at all, which cost 747 broadcast listings against 658 the moment two
+matches ran at once -- the whole 6.2% the request count rose by. The main path
+waits for the other thread, because a channel missing from the answer reads as a
+channel with no broadcast and is ruled out in silence; `warm` skips, because a
+warm is only a hint. Before adding a third place that asks Twitch anything, give
+it a claim and release it from a `finally`.
+
+**Wait for what is missing, not for what was asked for.** The other half of that
+fix. A key both answered and claimed is a state a claim holder never leaves -- it
+stores and releases in the same breath -- but one leaked claim produces it, and a
+waiter that conditions on the claim then waits for a notification already sent.
+Leaked on purpose, the caller sat in `wait` past a three-minute timeout with the
+answer in the dict beside it. A scan that hangs is worse than one that fails.
+
+**A worker's SQLite connection is in autocommit, and that is load-bearing.** A
+match's writes are spread over its whole length, so one transaction per match is
+SQLite's single write lock held across every Twitch call and every frame read
+inside it. Four of forty matches died of `database is locked` before
+`_resolve_overlapped` set `isolation_level = None`. Committing before each slow
+call fixes the slow calls you remember and not the one you forget. It costs
+nothing worth naming: 61 matches of `tonza#yxa` wrote 5,994 rows in 0.44s of a
+289.1s scan.
+
 **A library that asks for every core gets none of them on a shared host.**
 onnxruntime sizes its thread pool off `os.cpu_count()` and spins while it waits for
 work, so on a machine that reports cores it will not grant, every thread past the first
