@@ -1122,6 +1122,81 @@ overlapping changes a number set by the throttle. This is 20% off the phase that
 dominates a scan on a machine with cores to spare — which is the laptop, and
 whatever replaces the micro.
 
+#### A hundred matches, measured rather than projected (2026-12-03)
+
+Every hundred-match figure in this repository was taken on 2026-11-22, three
+commits ago, and the question it was asked to answer — *is a fresh hundred
+under five minutes* — had been projected since. So it was taken again.
+
+`canezerra#0114`, off the NA leaderboard, no database on this machine, so
+genuinely never seen. Its most recent hundred matches span **8.9 days**, all
+inside the fortnight, and HenrikDev's listing came back full at its 100 cap,
+so there are more below: this is a hundred matches that all still have live
+VOD retention, which is the harder case and not the easier one. Competitive
+64, Deathmatch 18, Custom 14, Team Deathmatch 4, as the account really is.
+Seven arms, each with a fresh account database, an **empty frame cache**, and
+its own copy of one frozen shared `twitch.db` — 45,216 channels, 22,476 bios,
+7,891 listings, 7,598 no-archive notes.
+
+**The Twitch bucket is no longer what binds, and that was the whole of the
+old argument.** OPEN.md section 4 priced a hundred matches at 4,336 requests,
+which is 5.42 minutes of an 800-point-a-minute bucket before a single frame is
+read, and concluded five minutes was arithmetically out of reach. It is now
+**2,458–2,478 requests, 3.10 minutes of budget**, and the HenrikDev quota
+sleep that cost 73.0s costs 3.0s. The listing cache and the no-archive cache
+did that, not anything here.
+
+| | 2026-11-22, `aliii#2008` | 2026-12-03, `canezerra#0114` |
+|---|---:|---:|
+| matches | 96 | 100 |
+| wall clock | 531.0s | 298.0–370.0s, mean **326.6s** |
+| Twitch requests | 4,336 | 2,458–2,478 |
+| Twitch budget needed | 5.42 min | **3.10 min** |
+| HenrikDev quota sleep | 73.0s | 3.0s |
+
+**One arm in five came in under five minutes.** So the honest answer to *is a
+fresh hundred consistently under five minutes on this laptop* is no, and it
+misses by 26.6s on average rather than by minutes.
+
+**The miss is all ingest, and resolve is almost deterministic.** Over five
+arms at the shipping width, ingest ranged 8.7s to 52.0s — a 43.4s spread, and
+it is twelve HenrikDev calls, so it is their server and not this code. Resolve
+over the four arms that read 404–412 frames was **287.6s with a 4.8s spread**.
+The fifth arm read 452 frames and took 317.9s, which prices an extra frame at
+0.71s of resolve and says the remaining variance is *how many frames there
+were*, not how fast they were read.
+
+So wall clock is 288s plus whatever HenrikDev takes, and five minutes needs
+ingest under about twelve seconds. **Ingest and resolve are sequential phases,
+and nothing about the first hundred matches requires the last ten to have been
+listed.** That is the gap, and it is the same shape as the one *Two matches
+at once* above closed: dead time sitting next to work.
+
+##### Two matches is the right number, and now it is measured
+
+`cpu.MAX_MATCHES = 2` was argued from the reader division and not measured
+against three and four. Measured, on the same account and the same hundred:
+
+| | frames | OCR a frame | ffmpeg a frame | total a frame | resolve |
+|---|---:|---:|---:|---:|---:|
+| width 2 | 410 | 1.25s | 0.97s | **2.22s** | 289.3s |
+| width 3 | 423 | 1.51s | 1.20s | 2.71s | 288.1s |
+| width 4 | 409 | 1.94s | 1.56s | **3.50s** | 274.2s |
+
+A frame costs **58% more** at width 4, because four watchers on a twelve-core
+laptop hold one engine each where two hold two. Watch thread-time climbs from
+334s to 660s while the resolve phase falls 289s to 274s: the extra parallelism
+is spent almost entirely on paying for slower frames. Per-frame cost is a
+ratio inside one run, so unlike the wall clock it does not depend on the
+noise — and the wall clock cannot settle this, because the two width-2 arms
+are 72s apart on their own and a 15s effect inside a 72s spread is the mistake
+*Hold the frames still* was written about.
+
+The found set was **identical in all seven arms** — 12 confirmed, 8 likely, 2
+unverified over the same 100 matches — with no match failing and no lock
+contention at any width. So is the request count, 2,458 to 2,478, which says
+the in-flight claims hold at four threads as well as at two.
+
 ### How a streamer is confirmed, and the two ways to get it wrong
 
 Finding the channel is the easy half. Proving it is the right person is the whole

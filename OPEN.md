@@ -211,6 +211,10 @@ is worst at guessing.
 
 ## 4. The five-minute budget meets the Twitch bucket
 
+> **Superseded in part, 2026-12-03.** The request count below has since more
+> than halved and the bucket is no longer what binds; section 12 has the
+> re-measurement. Everything here stands as what was true on 2026-11-22.
+
 **What was asked for:** a hundred matches for a name never scanned before, in
 under five minutes.
 
@@ -1110,37 +1114,64 @@ Not attempted. The measurements above are all from `scratchpad` scripts
 (`rank_the_finds.py`, `coin_flip.py`, `hit_fields.py`) and no code in the
 repository has changed.
 
-## 12. Two matches at once, and the three things it leaves open
+## 12. Two matches at once, and what the hundred then said
 
 Measured and shipped: resolving two matches at a time takes 20.2% off the
 resolve phase of a 40-match scan and buys no extra Twitch requests. The
 measurement, the eight arms and the two double-buys it exposed are in
-*Two matches at once* in the README. Three things it did not settle.
+*Two matches at once* in the README. Two of the three things it left open
+have since been measured; the one that replaced them is the interesting one.
 
-**Whether two is the right number.** `cpu.MAX_MATCHES = 2` was argued, not
-measured. The argument is that the reader width is divided rather than
-multiplied, so four matches on this laptop would be four watchers holding one
-engine each - which is *Reading a frame is cheap. Being lied to about the
-cores is not* read backwards, the engines no longer helping each other inside
-a candidate while four different VODs are waited on. That is a reason to
-expect three and four to be worse, and it is not a measurement that they are.
-The arms to run are `CLIPS_MATCHES=3` and `=4` against `=2` on the same
-account, same harness, empty frame cache each time.
+**Settled: two is the right width.** Three and four were argued against from
+the reader division and are now measured against it, seven arms on
+`canezerra#0114`. A frame costs 2.22s at width 2, 2.71s at width 3 and 3.50s
+at width 4 — 58% more — because four watchers on this laptop hold one engine
+each where two hold two. Watch thread-time climbs 334s to 660s while the
+resolve phase falls 289s to 274s, so the extra parallelism is spent almost
+entirely on paying for slower frames. `cpu.MAX_MATCHES` stays at 2. The found
+set was identical at every width, 12 confirmed and 8 likely over the same 100
+matches, and so was the request count, which says the in-flight claims hold at
+four threads as well as two.
 
-**It does nothing for the deployed box, by construction.** `cpu.matches()` is
-capped at the reader width, so a host granted one core returns 1 and runs
-`_resolve_serially` - the old loop, unchanged. The arithmetic in *A whole scan
-on one core* stands untouched: about 216 frames for a hundred matches, about
-25 minutes on the micro, and overlapping cannot change a number the throttle
-sets. What this is worth is worth something only on a host with cores to
-spare, which today means the laptop and whatever replaces the micro.
+**Settled: section 4's conclusion no longer follows.** That section priced a
+hundred fresh matches at 4,336 Twitch requests, which is 5.42 minutes of an
+800-point bucket before a frame is read, and concluded five minutes was
+arithmetically out of reach. Re-measured on 2026-12-03 it is **2,458-2,478
+requests, 3.10 minutes of budget**, and the HenrikDev quota sleep that cost
+73.0s costs 3.0s. The bucket is no longer what binds. Section 4's numbers
+stand as what was true on 2026-11-22 and should not be quoted as current.
 
-**The hundred-match number is stale.** Every full hundred-match measurement
-in this file predates `65af892` (the clip pool bought a match ahead) and
-`dd3501f` (the roster gate), and now this as well. Section 4's 531.0s and
-4,336 requests were taken on 2026-11-22 against `aliii#2008` and should not
-be quoted as current - the 40-match scans here make 1,155 requests, which if
-it scales is less than half of what section 4 priced the bucket at. Nobody has
-re-taken the hundred-match figure on current code, and until somebody does,
-*how close is a fresh hundred to five minutes* has no answer that was observed
-rather than projected.
+**Still open, and now the whole of the gap: ingest and resolve are sequential.**
+A hundred matches is 326.6s on average over five arms at the shipping width,
+298.0s to 370.0s, and **one arm in five came in under five minutes**. The miss
+is 26.6s on average. All of the variance is ingest: 8.7s to 52.0s over those
+five arms, a 43.4s spread, and it is twelve HenrikDev calls, so it is their
+server rather than this code. Resolve, over the four arms that read 404-412
+frames, was **287.6s with a 4.8s spread**; the fifth read 452 frames and took
+317.9s, which prices an extra frame at 0.71s and says the rest of the spread
+is how many frames there were, not how fast they were read.
+
+So wall clock is 288s plus whatever HenrikDev takes, and five minutes needs
+ingest under about twelve seconds. Nothing about resolving the first ten
+matches requires the last ten to have been listed: `_bulk_head` already
+returns ten whole matches for one point, and the resolve loop already hands
+rows out one at a time rather than iterating them in place. The shape of the fix is the same one that worked here —
+dead time next to work — and the thing to measure is whether starting the
+resolve on the first batch while the rest are still being fetched turns a mean
+of 326.6s into a mean near 288s.
+
+Two cautions for whoever does it. The scan's own report says what it covered,
+and a resolve that starts before the listing walk is finished must not be able
+to report on a subset as though it were the window — `IngestReport.complete`
+is what carries that and it would now be answered after the fact. And the
+match order matters: resolve currently sees the whole window and can be told
+what to do first, so a version that eats the listing in arrival order gives up
+whatever that ordering was worth.
+
+**Untouched: the deployed box.** `cpu.matches()` is capped at the reader width,
+so a host granted one core returns 1 and runs `_resolve_serially` — the old
+loop, unchanged. The arithmetic in *A whole scan on one core* stands: about 216
+frames for a hundred matches, about 25 minutes on the micro, and overlapping
+cannot change a number the throttle sets. Everything in this section is a
+laptop number, and the laptop reads a frame in 2.22s where the micro reads one
+in about 13s.
