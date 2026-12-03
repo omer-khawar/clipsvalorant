@@ -261,6 +261,42 @@ cannot meet the five-minute budget whatever is done to the request count. And th
 almost never a second candidate to read beside the first, so concurrency has to come
 from inside one candidate's ten frames or not at all.
 
+**Reading a frame faster has no safe lever left, and the one that worked moved
+a verdict.** A frame is 76.4% recognition, and recognition is billed by crop
+*width*, not by the box: over 60 frames r = +0.973 against total crop aspect
+ratio and +0.858 against the box count, and with both terms fitted the box
+count goes negative. So "recognise fewer boxes" is the wrong goal, and every
+geometric way to pick boxes to skip is measured dead over 114,380 boxes on
+4,106 frames — name-bearing boxes sit in every tenth of the screen, their
+heights are identical to four decimals, and they are *wider* than average
+(median aspect 9.78 against 5.93) because a Riot ID appears inside a killfeed
+or chat line rather than alone, so they are the expensive ones. The model is
+not a lever either: the Chinese dictionary's 6,625 classes are 0.9% of kernel
+time, the memory arena is worth 1.06x, and turning `enable_mem_pattern` off is
+20.2% *slower*. The details are in *Reading a frame faster* in the README.
+
+What did work was the shape churn — rapidocr pads each batch to
+`48 * max_wh_ratio` with no ceiling, so 127 of 149 batches were a width
+onnxruntime had never seen, and rounding those up to a ladder is 22.9% off
+OCR while moving no pixel. **It still does not ship**, and the reason is the
+trap: a different tensor width changes onnxruntime's convolution blocking, so
+floating-point sums land in a different order and a box near the score
+threshold flips. As strings that is symmetric noise, 119 lost against 114
+gained. As verdicts it cost a confirmation. `twitch.tv/redefy` is stored
+confirmed; both arms read its ten killfeed frames and found *the same three
+names*, and the only difference was `batman` on the **first** frame. `watch`
+branches on whether any name has been seen at all — holding one,
+`other_valorant` can never fire, so the unpatched arm read on to the post-game
+anchors and took nine names off the scoreboard; holding none, it stopped at
+five frames and the channel was rejected.
+
+**So a single box on an early frame can decide a verdict, and nothing warns
+you.** That is a fact about `watch`, not about OCR: `redefy` is one unlucky
+box from rejection today. Before changing anything that touches what a frame
+reads — the engine, its settings, the model, the preprocessing — price it at
+the altitude the answer is used, by replaying `watch` and the verdict rules
+over the broadcasts on disk. Counting strings will tell you it is free.
+
 ## Conventions
 
 Match the house style; it is deliberate and consistent.
