@@ -716,8 +716,8 @@ def test_restating_leaves_a_confirmation_the_screen_paid_for_alone():
 
 
 def test_an_expired_broadcast_does_not_delete_a_confirmation():
-    """Reported on razor#d4c: twitch.tv/cocapuppy was confirmed off ten of ten
-    lobby names, and a later scan dropped it from the page.
+    """Reported on the author's account: twitch.tv/cocapuppy was confirmed off
+    ten of ten lobby names, and a later scan dropped it from the page.
 
     Nothing about the streamer had changed. Twitch had deleted the broadcast,
     so the re-run reached "no VOD holds enough of the match" and wrote that

@@ -179,19 +179,36 @@ how the test suite runs.
 no WSGI app to hand them, and a scan is a background thread that outlives the request
 that started it by several minutes. What it needs is an ordinary process with a disk.
 
-**[deploy/ORACLE.md](deploy/ORACLE.md) is the current recipe** and the one that is
-maintained: an Oracle Always Free virtual machine, Docker Compose, and Caddy for a real
-certificate. It is free rather than nearly free, it is a runbook rather than a sketch,
-and every number in it was measured on the machine it describes. Read that; the rest of
-this section is the history and the parts that are true of any host.
+**`fly.toml` is the target and it is checked in**: one `shared-cpu-1x` Machine with
+1 GB and a volume at `/data`, deployed with `fly deploy`. A Machine is stopped 300
+seconds after it starts — the free trial's cap, which a card lifted. Fly has since
+replaced that trial with a Free Plan whose docs describe no such stop, and nobody has
+re-measured, so the five-minute budget is the length of a process on the host this was
+measured on rather than a goal to aim at. The resume path carries a scan across windows
+either way. OPEN.md sections 8 and 10 are the measurements.
+
+One caveat on all of that: the Fly trial ended on 2026-11-28 and this account cannot
+deploy there without a card, so Fly is the intended target and Oracle is what is
+actually serving. OPEN.md section 10 has the detail.
+
+**[deploy/ORACLE.md](deploy/ORACLE.md) is the fallback** and is maintained as one: an
+Oracle Always Free virtual machine, Docker Compose, and Caddy for a real certificate.
+It is a runbook rather than a sketch and every number in it was measured on the machine
+it describes. It buys a process nothing stops and pays about seven times the frame cost
+for it, 13.2s against 1.82s, so it is where a scan can finish slowly rather than fast.
+The rest of this section is the history and the parts that are true of any host.
 
 A hosted copy is better off than a local one in one respect: Twitch's embedded player
 wants a real hostname in its `parent` parameter, and `localhost` only works because
 Twitch makes an exception for it.
 
-`fly.toml` is still here and still works. Fly is where this ran first, and the move off
-it was not Fly's fault — Oracle's free tier is a whole machine with a disk, and a
-disk is what this needs. The CPU reasoning that used to be here was wrong; see *And
+Fly is where this ran first and it is the target. The detour through Oracle was made
+on two beliefs, and only one of them held. The five-minute kill did belong to the free
+trial — section 8 has five intervals within a second of 300, and Fly's log line named
+both the trial and the card. What did not hold is the disk: a Machine mounts a volume,
+so SQLite sits on a real disk there too. The resume path was worth building anyway,
+because a process can go away for reasons that have nothing to do with a timer. What Oracle actually buys is an uninterrupted process, which is worth having
+as a fallback and costs seven times the frame cost. The CPU reasoning that used to be here was wrong; see *And
 then the part that was mostly a bug after all* below.
 
 ### The queue
@@ -752,9 +769,9 @@ hours ago. `sweep.matches_due` is that policy and it is twenty lines long.
 The page did not use it. Pressing Search resolved **every match in the window, every
 time** — a name search per player and a broadcast listing per candidate, a few hundred
 Twitch calls per scan, to arrive back at what was already on disk. Reported as a
-30-minute scan of `razor#d4c`, an account that had been scanned several times already.
+30-minute scan of the author's own account, which had been scanned several times already.
 
-Against this repository's own `razor#d4c` database, with a 14-day window:
+Against this repository's own development database, with a 14-day window:
 
 | | matches resolved |
 |---|---|
@@ -794,7 +811,7 @@ scans had left it.
 
 | account | | matches checked | calls | points | quota pauses | wall clock |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| razor#d4c | repeat | 10 of 41 | 4 | 6 | 0 | 157s |
+| the author's account | repeat | 10 of 41 | 4 | 6 | 0 | 157s |
 | aliii#2008 | repeat | 30 of 93 | 3 | 4 | 0 | 184s |
 | yrn#wkmts | repeat | 44 of 45 | 3 | 4 | 0 | 164s |
 | muddy#mud1 | new, NA | 36 | 30 | 55 | 1 | 466s |
@@ -804,15 +821,16 @@ scans had left it.
 | resenha master#pollo | new, BR | 16 | 10 | 17 | 0 | 155s |
 
 **The HenrikDev side is finished.** A repeat scan is three or four calls and
-never waits for a window. razor's run skipped 31 of its 41 matches as already
-settled and bought three of its ten new ones in a single call. Even a cold
+never waits for a window. That account's run skipped 31 of its 41 matches as
+already settled and bought three of its ten new ones in a single call. Even a cold
 account on the far side of the world costs at most 61 points, which is two
 minutes of a Basic key.
 
 **The time is now entirely Twitch and OCR, and it does not scale with matches.**
-razor checked ten matches in 157s; yrn checked forty-four in 164s. The floor is
+The author's account checked ten matches in 157s; yrn checked forty-four in
+164s. The floor is
 the per-match sweep: every match pulls every Valorant clip created worldwide in
-its window and reads a bio for each channel behind them - 1,206 bios for razor's
+its window and reads a bio for each channel behind them - 1,206 bios for those
 ten matches, 5,357 for yrn's forty-four - before a single frame is read. What
 actually moves the number is frames: muddy read 140 and took 466s, blackcatw
 read 10 and took 141s.
@@ -836,7 +854,7 @@ one of those with a VOD that still covers the match.
 
 | account | matches | lobby-mates | with a candidate | with a surviving broadcast | confirmed | likely |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| razor#d4c | 40 | 261 | 197 | 7 | 0 | 0 |
+| the author's account | 40 | 261 | 197 | 7 | 0 | 0 |
 | aliii#2008 | 93 | 651 | 531 | 23 | 1 | 3 |
 | yrn#wkmts | 45 | 334 | 215 | **6** | 0 | 0 |
 | muddy#mud1 | 36 | 251 | 192 | 12 | 0 | 3 |
@@ -857,7 +875,7 @@ them, six openings are worth about one find, and drawing zero from six is an
 ordinary afternoon. The ladder is not the constraint and neither is the name
 matching; Twitch deleting broadcasts is.
 
-Worth noting what razor's row does *not* say. It shows zero confirmed in the
+Worth noting what that row does *not* say. It shows zero confirmed in the
 window while the page shows two, because vaerie and cocapuppy are on matches
 that have since aged out of fourteen days. That is the exact gap the "not
 re-checked for N days" line on each card now exists to explain.
@@ -1114,13 +1132,14 @@ thousand.
 
 ##### What this does not do
 
-It does not help the deployed box, and it is not meant to. `cpu.matches()`
-returns 1 on a host that grants one core, so the micro runs exactly the loop it
-ran yesterday, and the arithmetic in *A whole scan on one core* is untouched: a
-hundred matches is about 216 frames, about 25 minutes up there, and no amount of
-overlapping changes a number set by the throttle. This is 20% off the phase that
-dominates a scan on a machine with cores to spare — which is the laptop, and
-whatever replaces the micro.
+It does not help either host, and it is not meant to. `cpu.matches()` returns
+1 wherever one core is granted, which is both of them: a Fly `shared-cpu-1x`
+Machine reports one core honestly and Oracle's micro is a tenth of one, so both
+run exactly the loop they ran yesterday. This is 20% off the phase that
+dominates a scan on a machine with cores to spare — the laptop, and any host
+above one core. For the target it changes nothing: the Machine still reads a
+frame in 1.82s, and section 8's 420-470s for a cold hundred against a
+300-second window stands.
 
 #### A hundred matches, measured rather than projected (2026-12-03)
 
@@ -1255,6 +1274,114 @@ under the budget rather than comfortably inside it, and the 289s of it that
 is resolve is untouched. Ingest is no longer the thing to go after; frames
 are, and that is a different argument because every frame is evidence.
 
+##### Reading a frame faster: four dead ends and a cliff (2026-12-03)
+
+*Buying the map slices* leaves the budget as frames, so the frame was taken
+apart. rapidocr hands back a per-stage `elapse` beside every result and this
+project had been throwing it away; it is the breakdown. Twenty-four real
+frames, one engine on the three threads `cpu.readers` gives it:
+
+| | seconds | |
+|---|---:|---:|
+| detection | 0.238 | 17.5% |
+| angle classification | 0.000 | already off |
+| **recognition** | **1.041** | **76.4%** |
+| the rest — PNG decode, the call | 0.084 | 6.2% |
+| | 1.363 | 30.2 boxes a frame |
+
+So a frame is recognition. Timed where they actually run, rapidocr's own
+Python around it — the perspective crop, the resize and normalise, the CTC
+decode — is 0.014s of 1.387s, about 1%. There is nothing to win outside the
+model.
+
+**Recognition is billed by crop width, not by the box.** This matters because
+it decides which ideas are even worth testing, and the obvious reading of
+"34.5ms a box" is wrong. Over 60 frames, against recognition time: r = +0.858
+for the box count, **+0.973 for total crop aspect ratio** — width at the
+fixed height every crop is resized to. Fitted, `rec = 0.197 + 0.00671 ×
+aspect` at R² = 0.946, and with both terms the box-count coefficient goes
+*negative*, which is what rapidocr sorting crops by aspect ratio before it
+batches them should do. A frame with 165 boxes costs 18.5ms each; one with 17
+costs 55.1ms each.
+
+That kills merging adjacent boxes — a merged crop spans the gap and is wider
+than the two it replaces — and it reframes everything else as: skip boxes
+that are *wide*.
+
+**Dead end one, two and three: there is no box you can safely skip.**
+Detection hands back a box's coordinates before recognition runs on it, so
+geometry is the only thing knowable in time. Measured over **114,380 boxes on
+4,106 frames** against all 4,477 lobby names in the 25 databases here — a
+superset of what any one frame was searched for, so the losses below are the
+optimistic side:
+
+- **Position.** Name-bearing boxes sit in every tenth of the screen: each
+  band down the screen holds 6.7% to 13.9% of them, each band across it 4.1%
+  to 25.5%.
+- **Height.** Indistinguishable. Median 0.0208 of frame height for
+  name-bearing boxes and 0.0208 for every box.
+- **Width**, which is the one being billed, and it fails backwards:
+  name-bearing boxes are **wider** than average, median aspect 9.78 against
+  5.93, because a Riot ID appears inside a killfeed line or a chat line
+  rather than alone. They are 16.8% of the boxes and about 28% of the bill.
+  Cutting everything above aspect 30 removes 6.4% of the cost and loses 970
+  names; above 60 removes 0.2% and still loses 14.
+
+**Dead end four: the model and the session.** The shipped recognition model is
+`ch_PP-OCRv3_rec_infer.onnx`, whose output is `[batch, timesteps, 6625]` —
+the Chinese dictionary, where every Riot ID is Latin. An English model has 97
+classes, which sounds like free speed and is not: profiled node by node,
+everything carrying those 6,625 classes is **0.9% of kernel time**. The cost
+is the convolutional backbone (39.1% Conv, and 42% more in the hard-swish
+`Mul`/`Clip`/`Add`/`Div` chain). Two session settings were tried for
+completeness: rapidocr builds every session with `enable_cpu_mem_arena =
+False`, and turning the arena back on is worth 1.06x; turning
+`enable_mem_pattern` off is **20.2% slower**, which is the planner earning its
+keep.
+
+**The one that worked, and the cliff it fell off.** `resize_norm_img` pads a
+batch to `48 × max_wh_ratio` — the widest crop in it — and that expression has
+no ceiling, so almost every batch is a width of its own: **127 distinct widths
+across 149 batches**, 85% of them a shape onnxruntime had not seen, and it
+plans memory per shape. Replaying one real read's batches and rounding each
+width up to a 96-pixel ladder does *more* arithmetic and less planning, and
+the arithmetic is the cheaper half: 19.0% more padded pixels and **36.0% off
+the wall**. End to end over 120 frames, on a 64-pixel ladder, it is **22.9%
+off OCR** — 1.149s a frame to 0.886s. Across the 410 frames a hundred matches
+reads that is about 107s of CPU; what it would be on the clock was never
+measured, and is less than that, because two matches already run at once.
+
+It does not ship.
+
+Padding further to the right moves no pixel — each crop is still resized
+against the batch's true ratio, everything past it is zeros at either width,
+and `CTCLabelDecode` skips blank timesteps when it builds both the string and
+its confidence. A one-pixel ladder changes nothing at all — 0 of 1,095
+name-sized strings lost or gained over 60 frames, and the same box count —
+which is the control that proves the patch is the patch. But a different
+tensor width sends onnxruntime down a different convolution blocking path, so
+sums land in a different order and a box near the score threshold can flip.
+Counted as strings that is symmetric noise and looks affordable: 119
+name-sized strings lost against 114 gained, 494 lobby-name readings against
+496.
+
+Counted as verdicts it is not. Replaying the real `watch` and the real
+verdict rules over **all 104 broadcasts this project has ever read**, one
+moved: `twitch.tv/redefy`, stored **confirmed**, became a rejection.
+
+The mechanism is the part worth keeping. Both arms read `redefy`'s ten
+killfeed frames and found *the same three names*. The difference was one box
+on the **first** frame — `batman`, read unpatched and missed laddered — and
+`watch` branches on whether any name has been seen at all. Holding one name,
+`other_valorant` can never fire, so the unpatched arm kept reading, reached
+the post-game anchors and took nine names off the scoreboard. Holding none,
+it hit five frames with three Valorant frames and stopped dead. One marginal
+box, and a confirmation becomes a rejection.
+
+So the honest summary is that **a frame has no safe lever left**, and the
+thing that found it is not really a fact about OCR: `redefy` is one unlucky
+box from rejection today, with no patch at all.
+
 ### How a streamer is confirmed, and the two ways to get it wrong
 
 Finding the channel is the easy half. Proving it is the right person is the whole
@@ -1339,7 +1466,7 @@ Layer 2 returns it first on every later match, and the mistake comes back lookin
 history repeating as corroboration. `restate_verdicts` re-judges every stored encounter from
 the evidence already on the row — no API call, no frame — which is the only way a match whose
 broadcasts Twitch has deleted ever gets corrected. Run against this repository's own
-`razor#d4c` database, it left both real finds (`vaerie`, `cocapuppy`) untouched.
+development database, it left both real finds (`vaerie`, `cocapuppy`) untouched.
 
 Two details that carry more weight than they look like they should. The **broadcast title** is
 a free game check — *"short valo stream"* against *"SECRET DEADLOCK STREAM"* — and a

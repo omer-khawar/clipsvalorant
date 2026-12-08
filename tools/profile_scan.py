@@ -18,8 +18,8 @@ so, which is a bug under this project's budget rather than a cost. The other
 is the serial tail -- wall-clock minus everything that overlapped -- because
 that is what parallelism can still buy.
 
-    .venv/Scripts/python.exe tools/profile_scan.py "Razor#D4C" --days 14
-    .venv/Scripts/python.exe tools/profile_scan.py "Razor#D4C" --fresh
+    .venv/Scripts/python.exe tools/profile_scan.py "name#tag" --days 14
+    .venv/Scripts/python.exe tools/profile_scan.py "name#tag" --fresh
 
 `--fresh` copies nothing and deletes nothing: it points the scan at a scratch
 database and a scratch frame cache, so a first-time scan can be measured

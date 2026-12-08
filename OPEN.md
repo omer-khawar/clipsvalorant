@@ -99,12 +99,13 @@ attempts before a match is left alone.
 
 | account | in window | due | settled |
 | --- | ---: | ---: | ---: |
-| razor#d4c | 38 | 7 | 31 |
+| the author's account | 38 | 7 | 31 |
 | aliii#2008 | 93 | 30 | 63 |
 | yrn#wkmts | 45 | 44 | 1 |
 
-The policy works. razor's seven are the matches under four days old, which are
-re-checked because a Twitch VOD can appear after the match it contains. yrn's
+The policy works. That account's seven are the matches under four days old,
+which are re-checked because a Twitch VOD can appear after the match it
+contains. yrn's
 forty-four are due because nothing ever resolved them, which is question 1 and
 not this one.
 
@@ -163,8 +164,9 @@ before anything is concluded from the numbers below.**
 
 **What changed.** A repeat scan is now three or four HenrikDev calls and never
 waits for a quota window. **Measured 2026-11-21 across eight accounts**, the
-API is no longer where the time goes: razor#d4c checked ten matches in 157s and
-yrn#wkmts checked forty-four in 164s, because the floor is the per-match Twitch
+API is no longer where the time goes: the author's account checked ten matches
+in 157s and yrn#wkmts checked forty-four in 164s, because the floor is the
+per-match Twitch
 sweep - thousands of bios read before a frame is touched - and what moves the
 number past that floor is VOD frames, not matches.
 
@@ -907,9 +909,13 @@ six was buying may have been a single broadcast.
 > timer, so `CLIPS_UPTIME_LIMIT_S` is unset there and the countdown banner
 > simply does not appear.
 
-**What was asked for:** the five-minute stop is not going away - a card does
-not remove it (section 8) and turning autostop off is a bill - so the scan
-has to live through it instead of fitting inside it.
+**What was asked for:** the five-minute stop had to be survived rather than
+fitted inside. Section 8 measured it and explicitly left open whether a card
+removed it; this section used to cite section 8 for the claim that one did not,
+which section 8 never made. Fly's own log line said a card lifted it, and the
+trial it belonged to has since been replaced (CLAUDE.md, *Deploying*). None of
+that changes the work below, which is about the process going away mid-scan
+whatever takes it away.
 
 **What already worked.** Every match commits as it finishes, and the two
 attempt counters were built for exactly this: `resolve_finished` with
@@ -1170,12 +1176,71 @@ comfortably inside, and every remaining second is frames: 410 of them at 2.22s
 each of CPU. Going after that means reading fewer frames or reading them
 faster, and the first is an argument about evidence rather than about speed —
 *A frame budget may be reordered but not enlarged* in CLAUDE.md, and *Reading
-the rejections by hand* in the README, are where that argument lives.
+the rejections by hand* in the README, are where that argument lives. Reading
+them faster was then measured end to end, and section 13 is what it found.
 
-**Untouched: the deployed box.** `cpu.matches()` is capped at the reader width,
-so a host granted one core returns 1 and runs `_resolve_serially` — the old
-loop, unchanged. The arithmetic in *A whole scan on one core* stands: about 216
-frames for a hundred matches, about 25 minutes on the micro, and overlapping
-cannot change a number the throttle sets. Everything in this section is a
-laptop number, and the laptop reads a frame in 2.22s where the micro reads one
-in about 13s.
+**Untouched: both hosts.** `cpu.matches()` is capped at the reader width, so a
+host granted one core returns 1 and runs `_resolve_serially` — the old loop,
+unchanged. That is both of them: a Fly `shared-cpu-1x` Machine reports one core
+honestly, so the overlap does nothing on the target either, and Oracle's micro
+is a tenth of one. Everything in this section is a laptop number. A frame is
+2.22s here, 1.82s on the Machine and about 13.2s on the micro, so Fly is where
+five minutes is arguable at all — section 8 puts a cold hundred up there at
+420-470s against a 300-second window, and section 10 is why a scan survives
+crossing one.
+
+## 13. A frame has no safe lever left, and finding that out found something worse
+
+Measured 2026-12-03, after section 12 left the whole remaining budget as 410
+frames at 2.22s each. The full workings are in *Reading a frame faster: four
+dead ends and a cliff* in the README; this is what is settled and what it
+opened.
+
+**Settled: the cost is recognition, and recognition is width.** A frame is
+17.5% detection, 76.4% recognition and about 1% rapidocr's own Python around
+it. Recognition tracks total crop width, not the number of boxes — r = +0.973
+against aspect against +0.858 against the count — so every plan that starts
+"recognise fewer boxes" is answering the wrong question, merging adjacent
+boxes costs more rather than less, and the only boxes worth skipping would be
+wide ones.
+
+**Settled: no box can be skipped safely.** Over 114,380 boxes on 4,106 frames
+against 4,477 lobby names, name-bearing boxes are spread across every region
+of the frame, are indistinguishable by height, and are *wider* than average,
+so a width cut hits them first. The model is not a lever either: the 6,625
+Chinese classes are 0.9% of kernel time, the memory arena 1.06x, and
+`enable_mem_pattern` off is 20.2% slower. These are all negative results and
+they are worth having written down, because each of them looks obviously
+right until it is measured.
+
+**Settled, and rejected on effectiveness: the shape ladder.** rapidocr pads
+each recognition batch to `48 * max_wh_ratio`, which has no ceiling, so 127 of
+149 batches were a tensor shape onnxruntime had not seen and had to plan for.
+Rounding the padded width up to a ladder is **22.9% off OCR** — 1.149s a frame
+to 0.886s over 120 frames, about 107s of CPU across the 410 frames a hundred
+matches reads, though what that is on the clock was never measured and is less,
+since two matches already run at once. It moves no pixel, which a one-pixel
+ladder confirms over 1,095 name-sized strings, none lost and none gained.
+Replayed through the real `watch` and the real verdict rules over all 104
+broadcasts on disk, it flipped `twitch.tv/redefy` from a stored `confirmed`
+to a rejection, on one box on one frame. A 1-in-104 lost confirmation is not
+a trade this project makes, so it was not committed. The patch and its
+contract tests exist and were thrown away deliberately; the reasoning is in
+CLAUDE.md under *Reading a frame faster has no safe lever left*.
+
+**Open, and more interesting than the ladder: `other_valorant` is decided by
+one early box.** It rejects on five frames, three of them Valorant, and no
+lobby name — and `redefy` passes that test today only because `batman` is read
+on its first frame. Nothing about that box is robust. Nobody has counted how
+many of the stored confirmations sit one marginal read from rejection, and
+until somebody does, the rule's measured safety record — *Reading the
+rejections by hand* in the README — is a statement about the reads that
+happened rather than about the rule itself.
+
+**Open: where the remaining 289s comes from, now that it is not the frame.**
+Ingest is answered, the Twitch bucket is answered, the overlap is shipped and
+the frame is closed. What is left is reading *fewer* frames, which is an
+argument about evidence and not about speed, or a machine that reads one
+faster than 2.22s. The second is section 8's territory. The target
+reads a frame in 1.82s rather than the micro's 13.2s, so the question on Fly is
+the 300-second window rather than the frame.
