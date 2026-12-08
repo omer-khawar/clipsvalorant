@@ -1,14 +1,33 @@
 # Putting val:grind on an Oracle Always Free machine
 
+> **This is the fallback, not the target.** `fly.toml` in the repository root is
+> the target: a Fly Machine reads a frame in 1.82s against this box's 13.2s. What
+> Oracle buys is a process nothing stops, because Fly stops a Machine 300 seconds
+> after it starts — so this is the host for a scan that may finish slowly, and Fly
+> is the host for one that has to finish fast.
+>
+> It is also what is serving today: the Fly trial ended on 2026-11-28 and this
+> account cannot deploy there without a card, so the target is an intent rather
+> than a current address. OPEN.md section 10 has that.
+>
+> The five-minute kill that drove the move here was the free trial's, and a card
+> lifted it. Fly has since replaced that trial with a Free Plan whose docs describe
+> no such stop; nobody has re-measured, because this account cannot deploy. OPEN.md
+> section 8 has the measurement and section 10 the resume path that makes a stop
+> survivable whatever causes it. The rest of this runbook is accurate and maintained.
+
 Why here: it is the only host that is genuinely free forever *and* changes
 nothing about how the app works. The public IPv4 is included, the disk is a
 real disk so SQLite stays exactly as it is, outbound transfer is 10 TB a
 month, and the architecture is supported — so not one line of code differs
 from what runs on your laptop.
 
-What it replaces: a Fly trial machine that was killed every five minutes,
-which is why no scan ever finished. A full 100-match scan needs **about 13.5
-minutes** uninterrupted (measured: 341s of ingest, 461s of resolve).
+What it was written to replace: a Fly Machine stopped every five minutes, which
+at the time meant no scan ever finished. That stop was the trial's; what has changed
+since is that a scan now resumes across windows, and that the trial itself is gone. A full 100-match
+scan needed **about 13.5 minutes** uninterrupted (measured: 341s of ingest, 461s
+of resolve) — a figure that predates the ingest and resolve work in OPEN.md
+sections 12 and 13 and should not be quoted as current.
 
 ---
 

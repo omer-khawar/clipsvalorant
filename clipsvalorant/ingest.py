@@ -137,7 +137,7 @@ def _bulk_slices(
 
     Adding the map filter is what turns it into a window. The filter is
     applied before the ten are counted, so every map answers with its own ten
-    most recent: measured on 2026-11-22, `Razor#D4C`'s Lotus slice reached 5
+    most recent: measured on 2026-11-22, the author's Lotus slice reached 5
     November where the unfiltered call stopped at the 18th. A fortnight is
     spread over eight or nine maps, so eight or nine points buy what used to
     cost ninety - and the quota sleep that used to sit in front of every scan

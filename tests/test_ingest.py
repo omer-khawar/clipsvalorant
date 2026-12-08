@@ -449,7 +449,7 @@ def test_the_window_is_bought_a_map_at_a_time(cfg, monkeypatch, sample_payload):
     matches for one point and ignores `page`, so unsliced it only ever
     reached the ten most recent and the rest of the window cost a call each.
     The map filter is applied before the ten are counted, so each map answers
-    with its own ten most recent - measured 2026-11-22, Razor#D4C's Lotus
+    with its own ten most recent - measured 2026-11-22, the author's Lotus
     slice reached 5 November where the unfiltered call stopped at the 18th.
     Six matches over two maps must therefore cost two calls, not six."""
     from datetime import datetime, timezone

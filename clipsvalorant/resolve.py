@@ -964,8 +964,9 @@ def _remember_encounter(
     silently deletes work that can never be redone - the VOD is gone, so no
     later run can confirm it again.
 
-    Reported on razor#d4c: twitch.tv/cocapuppy, confirmed off ten of ten lobby
-    names on the first frame, was gone from the page after a later scan. Only
+    Reported on the author's account: twitch.tv/cocapuppy, confirmed off ten of
+    ten lobby names on the first frame, was gone from the page after a later
+    scan. Only
     the row had changed; the find itself was still true.
     """
     if _confirmation_would_be_lost(conn, match_id, cand):
@@ -1469,8 +1470,9 @@ class Lookups:
     up in several matches, and a name search returns the same established
     streamer in most of them, so the same channel is asked for its broadcast
     listing again and again. Measured on a cold fourteen-day scan of
-    Razor#D4C on 2026-11-22: 1,191 listing calls covering 920 distinct
-    channels, one channel listed 29 separate times, and 333 name searches
+    the author's account on 2026-11-22: 1,191 listing calls covering 920
+    distinct channels, one channel listed 29 separate times, and 333 name
+    searches
     covering 225 distinct names.
 
     None of those answers can change during one scan, and two of them cannot

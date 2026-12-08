@@ -179,19 +179,36 @@ how the test suite runs.
 no WSGI app to hand them, and a scan is a background thread that outlives the request
 that started it by several minutes. What it needs is an ordinary process with a disk.
 
-**[deploy/ORACLE.md](deploy/ORACLE.md) is the current recipe** and the one that is
-maintained: an Oracle Always Free virtual machine, Docker Compose, and Caddy for a real
-certificate. It is free rather than nearly free, it is a runbook rather than a sketch,
-and every number in it was measured on the machine it describes. Read that; the rest of
-this section is the history and the parts that are true of any host.
+**`fly.toml` is the target and it is checked in**: one `shared-cpu-1x` Machine with
+1 GB and a volume at `/data`, deployed with `fly deploy`. A Machine is stopped 300
+seconds after it starts — the free trial's cap, which a card lifted. Fly has since
+replaced that trial with a Free Plan whose docs describe no such stop, and nobody has
+re-measured, so the five-minute budget is the length of a process on the host this was
+measured on rather than a goal to aim at. The resume path carries a scan across windows
+either way. OPEN.md sections 8 and 10 are the measurements.
+
+One caveat on all of that: the Fly trial ended on 2026-11-28 and this account cannot
+deploy there without a card, so Fly is the intended target and Oracle is what is
+actually serving. OPEN.md section 10 has the detail.
+
+**[deploy/ORACLE.md](deploy/ORACLE.md) is the fallback** and is maintained as one: an
+Oracle Always Free virtual machine, Docker Compose, and Caddy for a real certificate.
+It is a runbook rather than a sketch and every number in it was measured on the machine
+it describes. It buys a process nothing stops and pays about seven times the frame cost
+for it, 13.2s against 1.82s, so it is where a scan can finish slowly rather than fast.
+The rest of this section is the history and the parts that are true of any host.
 
 A hosted copy is better off than a local one in one respect: Twitch's embedded player
 wants a real hostname in its `parent` parameter, and `localhost` only works because
 Twitch makes an exception for it.
 
-`fly.toml` is still here and still works. Fly is where this ran first, and the move off
-it was not Fly's fault — Oracle's free tier is a whole machine with a disk, and a
-disk is what this needs. The CPU reasoning that used to be here was wrong; see *And
+Fly is where this ran first and it is the target. The detour through Oracle was made
+on two beliefs, and only one of them held. The five-minute kill did belong to the free
+trial — section 8 has five intervals within a second of 300, and Fly's log line named
+both the trial and the card. What did not hold is the disk: a Machine mounts a volume,
+so SQLite sits on a real disk there too. The resume path was worth building anyway,
+because a process can go away for reasons that have nothing to do with a timer. What Oracle actually buys is an uninterrupted process, which is worth having
+as a fallback and costs seven times the frame cost. The CPU reasoning that used to be here was wrong; see *And
 then the part that was mostly a bug after all* below.
 
 ### The queue
@@ -752,9 +769,9 @@ hours ago. `sweep.matches_due` is that policy and it is twenty lines long.
 The page did not use it. Pressing Search resolved **every match in the window, every
 time** — a name search per player and a broadcast listing per candidate, a few hundred
 Twitch calls per scan, to arrive back at what was already on disk. Reported as a
-30-minute scan of `razor#d4c`, an account that had been scanned several times already.
+30-minute scan of the author's own account, which had been scanned several times already.
 
-Against this repository's own `razor#d4c` database, with a 14-day window:
+Against this repository's own development database, with a 14-day window:
 
 | | matches resolved |
 |---|---|
@@ -794,7 +811,7 @@ scans had left it.
 
 | account | | matches checked | calls | points | quota pauses | wall clock |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| razor#d4c | repeat | 10 of 41 | 4 | 6 | 0 | 157s |
+| the author's account | repeat | 10 of 41 | 4 | 6 | 0 | 157s |
 | aliii#2008 | repeat | 30 of 93 | 3 | 4 | 0 | 184s |
 | yrn#wkmts | repeat | 44 of 45 | 3 | 4 | 0 | 164s |
 | muddy#mud1 | new, NA | 36 | 30 | 55 | 1 | 466s |
@@ -804,15 +821,16 @@ scans had left it.
 | resenha master#pollo | new, BR | 16 | 10 | 17 | 0 | 155s |
 
 **The HenrikDev side is finished.** A repeat scan is three or four calls and
-never waits for a window. razor's run skipped 31 of its 41 matches as already
-settled and bought three of its ten new ones in a single call. Even a cold
+never waits for a window. That account's run skipped 31 of its 41 matches as
+already settled and bought three of its ten new ones in a single call. Even a cold
 account on the far side of the world costs at most 61 points, which is two
 minutes of a Basic key.
 
 **The time is now entirely Twitch and OCR, and it does not scale with matches.**
-razor checked ten matches in 157s; yrn checked forty-four in 164s. The floor is
+The author's account checked ten matches in 157s; yrn checked forty-four in
+164s. The floor is
 the per-match sweep: every match pulls every Valorant clip created worldwide in
-its window and reads a bio for each channel behind them - 1,206 bios for razor's
+its window and reads a bio for each channel behind them - 1,206 bios for those
 ten matches, 5,357 for yrn's forty-four - before a single frame is read. What
 actually moves the number is frames: muddy read 140 and took 466s, blackcatw
 read 10 and took 141s.
@@ -836,7 +854,7 @@ one of those with a VOD that still covers the match.
 
 | account | matches | lobby-mates | with a candidate | with a surviving broadcast | confirmed | likely |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| razor#d4c | 40 | 261 | 197 | 7 | 0 | 0 |
+| the author's account | 40 | 261 | 197 | 7 | 0 | 0 |
 | aliii#2008 | 93 | 651 | 531 | 23 | 1 | 3 |
 | yrn#wkmts | 45 | 334 | 215 | **6** | 0 | 0 |
 | muddy#mud1 | 36 | 251 | 192 | 12 | 0 | 3 |
@@ -857,7 +875,7 @@ them, six openings are worth about one find, and drawing zero from six is an
 ordinary afternoon. The ladder is not the constraint and neither is the name
 matching; Twitch deleting broadcasts is.
 
-Worth noting what razor's row does *not* say. It shows zero confirmed in the
+Worth noting what that row does *not* say. It shows zero confirmed in the
 window while the page shows two, because vaerie and cocapuppy are on matches
 that have since aged out of fourteen days. That is the exact gap the "not
 re-checked for N days" line on each card now exists to explain.
@@ -1114,13 +1132,14 @@ thousand.
 
 ##### What this does not do
 
-It does not help the deployed box, and it is not meant to. `cpu.matches()`
-returns 1 on a host that grants one core, so the micro runs exactly the loop it
-ran yesterday, and the arithmetic in *A whole scan on one core* is untouched: a
-hundred matches is about 216 frames, about 25 minutes up there, and no amount of
-overlapping changes a number set by the throttle. This is 20% off the phase that
-dominates a scan on a machine with cores to spare — which is the laptop, and
-whatever replaces the micro.
+It does not help either host, and it is not meant to. `cpu.matches()` returns
+1 wherever one core is granted, which is both of them: a Fly `shared-cpu-1x`
+Machine reports one core honestly and Oracle's micro is a tenth of one, so both
+run exactly the loop they ran yesterday. This is 20% off the phase that
+dominates a scan on a machine with cores to spare — the laptop, and any host
+above one core. For the target it changes nothing: the Machine still reads a
+frame in 1.82s, and section 8's 420-470s for a cold hundred against a
+300-second window stands.
 
 #### A hundred matches, measured rather than projected (2026-12-03)
 
@@ -1447,7 +1466,7 @@ Layer 2 returns it first on every later match, and the mistake comes back lookin
 history repeating as corroboration. `restate_verdicts` re-judges every stored encounter from
 the evidence already on the row — no API call, no frame — which is the only way a match whose
 broadcasts Twitch has deleted ever gets corrected. Run against this repository's own
-`razor#d4c` database, it left both real finds (`vaerie`, `cocapuppy`) untouched.
+development database, it left both real finds (`vaerie`, `cocapuppy`) untouched.
 
 Two details that carry more weight than they look like they should. The **broadcast title** is
 a free game check — *"short valo stream"* against *"SECRET DEADLOCK STREAM"* — and a

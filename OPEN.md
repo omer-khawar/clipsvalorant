@@ -99,12 +99,13 @@ attempts before a match is left alone.
 
 | account | in window | due | settled |
 | --- | ---: | ---: | ---: |
-| razor#d4c | 38 | 7 | 31 |
+| the author's account | 38 | 7 | 31 |
 | aliii#2008 | 93 | 30 | 63 |
 | yrn#wkmts | 45 | 44 | 1 |
 
-The policy works. razor's seven are the matches under four days old, which are
-re-checked because a Twitch VOD can appear after the match it contains. yrn's
+The policy works. That account's seven are the matches under four days old,
+which are re-checked because a Twitch VOD can appear after the match it
+contains. yrn's
 forty-four are due because nothing ever resolved them, which is question 1 and
 not this one.
 
@@ -163,8 +164,9 @@ before anything is concluded from the numbers below.**
 
 **What changed.** A repeat scan is now three or four HenrikDev calls and never
 waits for a quota window. **Measured 2026-11-21 across eight accounts**, the
-API is no longer where the time goes: razor#d4c checked ten matches in 157s and
-yrn#wkmts checked forty-four in 164s, because the floor is the per-match Twitch
+API is no longer where the time goes: the author's account checked ten matches
+in 157s and yrn#wkmts checked forty-four in 164s, because the floor is the
+per-match Twitch
 sweep - thousands of bios read before a frame is touched - and what moves the
 number past that floor is VOD frames, not matches.
 
@@ -907,9 +909,13 @@ six was buying may have been a single broadcast.
 > timer, so `CLIPS_UPTIME_LIMIT_S` is unset there and the countdown banner
 > simply does not appear.
 
-**What was asked for:** the five-minute stop is not going away - a card does
-not remove it (section 8) and turning autostop off is a bill - so the scan
-has to live through it instead of fitting inside it.
+**What was asked for:** the five-minute stop had to be survived rather than
+fitted inside. Section 8 measured it and explicitly left open whether a card
+removed it; this section used to cite section 8 for the claim that one did not,
+which section 8 never made. Fly's own log line said a card lifted it, and the
+trial it belonged to has since been replaced (CLAUDE.md, *Deploying*). None of
+that changes the work below, which is about the process going away mid-scan
+whatever takes it away.
 
 **What already worked.** Every match commits as it finishes, and the two
 attempt counters were built for exactly this: `resolve_finished` with
@@ -1173,13 +1179,15 @@ faster, and the first is an argument about evidence rather than about speed —
 the rejections by hand* in the README, are where that argument lives. Reading
 them faster was then measured end to end, and section 13 is what it found.
 
-**Untouched: the deployed box.** `cpu.matches()` is capped at the reader width,
-so a host granted one core returns 1 and runs `_resolve_serially` — the old
-loop, unchanged. The arithmetic in *A whole scan on one core* stands: about 216
-frames for a hundred matches, about 25 minutes on the micro, and overlapping
-cannot change a number the throttle sets. Everything in this section is a
-laptop number, and the laptop reads a frame in 2.22s where the micro reads one
-in about 13s.
+**Untouched: both hosts.** `cpu.matches()` is capped at the reader width, so a
+host granted one core returns 1 and runs `_resolve_serially` — the old loop,
+unchanged. That is both of them: a Fly `shared-cpu-1x` Machine reports one core
+honestly, so the overlap does nothing on the target either, and Oracle's micro
+is a tenth of one. Everything in this section is a laptop number. A frame is
+2.22s here, 1.82s on the Machine and about 13.2s on the micro, so Fly is where
+five minutes is arguable at all — section 8 puts a cold hundred up there at
+420-470s against a 300-second window, and section 10 is why a scan survives
+crossing one.
 
 ## 13. A frame has no safe lever left, and finding that out found something worse
 
@@ -1233,5 +1241,6 @@ happened rather than about the rule itself.
 Ingest is answered, the Twitch bucket is answered, the overlap is shipped and
 the frame is closed. What is left is reading *fewer* frames, which is an
 argument about evidence and not about speed, or a machine that reads one
-faster than 2.22s. The second is section 8's territory and is still the only
-honest route for the deployed box, which reads a frame in about 13s.
+faster than 2.22s. The second is section 8's territory. The target
+reads a frame in 1.82s rather than the micro's 13.2s, so the question on Fly is
+the 300-second window rather than the frame.

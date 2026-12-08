@@ -351,7 +351,7 @@ def watch(reader, frames, vod_id: str, vod_offset_s: float,
                 # Both are answers, and the second one is the commoner
                 # by far: most candidates are the wrong person, and
                 # reading five more frames of somebody else's match
-                # cannot change that. Across one lobby of razor#d4c's
+                # cannot change that. Across one lobby of the author's
                 # that is the difference between ten frames per
                 # rejected candidate and five, on the single slowest
                 # thing a scan does.

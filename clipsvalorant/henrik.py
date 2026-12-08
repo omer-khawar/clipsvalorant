@@ -314,7 +314,7 @@ class HenrikClient:
         ten most recent. `map_name` is what turns that from a head into a
         window. The filter is applied before the ten are counted, so each map
         answers with its own ten most recent and the slices barely overlap -
-        measured on 2026-11-22, `Razor#D4C` returned ten Lotus matches
+        measured on 2026-11-22, the author's account returned ten Lotus matches
         reaching back to 5 November where the unfiltered call reached only to
         the 18th, and the two answers shared three ids. A fortnight is
         therefore one point per map played rather than one and a half per

@@ -550,8 +550,9 @@ def test_a_match_that_finishes_is_stamped_and_then_skipped(loop, monkeypatch):
 
 def test_a_channel_is_listed_once_for_the_whole_scan(resolved, sample_match):
     """The measurement that made this worth doing. A cold fourteen-day scan
-    of Razor#D4C made 1,191 broadcast-listing calls covering 920 distinct
-    channels, and asked about one channel 29 separate times - once per match
+    of the author's account made 1,191 broadcast-listing calls covering 920
+    distinct channels, and asked about one channel 29 separate times - once
+    per match
     it was a candidate in. A listing cannot change inside one scan, and a
     listing taken now is a complete answer about any match that has already
     finished, so the second match must spend nothing."""

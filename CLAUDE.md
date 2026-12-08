@@ -24,15 +24,57 @@ Python 3.11+. Runtime dependencies are `httpx`, `pydantic` and `typer`; Layer 5 
 
 ## Deploying
 
-An Oracle Always Free VM runs the deployed copy. `/opt/clipsvalorant` is a real git
-checkout, so a deploy is:
+**Fly is the target.** `fly.toml` is checked in, so a deploy is:
+
+```bash
+fly deploy
+```
+
+One Machine, `shared-cpu-1x` with 1 GB, and a volume `clipsvalorant_data` mounted at
+`/data` so SQLite sits on a real disk.
+
+**A Machine was stopped 300 seconds after every start, and that was the trial's
+cap.** `8911330c421e68` was started at 12:35:30 and stopped by flyd at 12:40:30 on
+2026-11-23, five minutes to the second, `exit_code=0 requested_stop=true`, with
+`min_machines_running = 1` set and an external `/healthz` answering 200 throughout. A
+stopwatch that lands within a second of 300 five times running is not Fly Proxy's idle
+sweep, which stops a Machine whose load is 0 whenever it next looks; Fly's own log line
+at the time read "Trial machine stopping. To run for longer than 5m0s, add a credit
+card", so a card lifted it. OPEN.md sections 8 and 10 are the measurements.
+
+**That regime no longer exists, and nothing here has been re-measured against what
+replaced it.** Read 2026-12-03: the page that was *Fly.io Free Trial* is now *Fly.io
+Free Plan*, it says the plan "doesn't expire", and neither it nor the autostop/autostart
+page mentions trial Machines or a five-minute stop at all. The plan is $1 of credit
+without a card, expiring after seven days, or $5 of usage a month once a card is on
+file, with at most three Machines and volumes up to 5 GB - and the pricing page says
+every organization bar a linked one requires a card on file. So 300 seconds is a fact
+about the host this was measured on and may not be a fact about Fly today, which only a
+deploy would settle and this account cannot do. `CLIPS_UPTIME_LIMIT_S = "300"` is what
+tells the app rather than leaving it to infer a deadline nothing announces, and
+`scan_in_flight`, `resolve_attempts` and `resolve_finished` carry a scan across whatever
+stops it.
+
+**The target is not reachable from this account today.** OPEN.md section 10 records
+that the Fly trial ended on 2026-11-28: `flyctl status`, `flyctl apps list` and any
+deploy answer "trial has ended, please add a credit card", and `clipsvalorant.fly.dev`
+stopped answering. So Fly is where this is meant to run and Oracle is what is actually
+serving until a card goes on the account - which is a bill rather than a config change,
+and sits against the free-tier-only rule this project is built under. Nothing below is
+withdrawn; it is what `shared-cpu-1x` did when it could be measured.
+
+**Oracle Always Free is the fallback**, and [deploy/ORACLE.md](deploy/ORACLE.md) is
+its runbook. It buys the one thing Fly will not sell, a process nothing stops, and
+pays about seven times the frame cost for it: 13.2s on the micro shape against 1.82s
+on the Machine. It is where a scan can finish slowly, not where one finishes fast.
+`/opt/clipsvalorant` there is a real git checkout, so a deploy is:
 
 ```bash
 ssh ubuntu@<the box> 'cd /opt/clipsvalorant && git pull && sudo systemctl restart clipsvalorant'
 ```
 
-About 40 seconds for a Python change, because the Dockerfile installs dependencies
-before it copies source. Touching `pyproject.toml` reinstalls onnxruntime and opencv and
+**True of either host.** About 40 seconds for a Python change, because the
+Dockerfile installs dependencies before it copies source. Touching `pyproject.toml` reinstalls onnxruntime and opencv and
 costs five minutes. The site answers 502 for a few seconds during a restart while the
 app imports onnxruntime; it clears itself. A restart drops the *queue*, which is in
 memory, but no longer drops the scan that was running: `scan_in_flight` in the shared
@@ -41,7 +83,9 @@ is picked up on the next boot under the same ticket. A deploy mid-scan therefore
 resumes that scan rather than losing it — which also means a deploy will not stop a
 scan you wanted stopped.
 
-Secrets live in `deploy/.env` on the box and are not in the repository. `data/` and
+Secrets are not in the repository: on Fly the Riot ID, the API keys and the page
+password arrive through `fly secrets set`, and on the Oracle box they live in
+`deploy/.env`. `data/` and
 `*.db` are gitignored and hold real Riot IDs; keep them out of commits and out of
 anything that leaves the machine.
 
@@ -139,7 +183,7 @@ resuming.** `resolve_recent` increments `resolve_attempts` and commits
 *before* calling `resolve_match`, then stamps `last_resolved_at` after. It
 reads like redundant bookkeeping and it is not: the two columns answer
 different questions, "how often did we try" and "did we get to the end". A
-match killed part-way — a deploy, Fly's trial stopping the Machine on its
+match killed part-way — a deploy, Fly stopping the Machine on the trial's
 five-minute timer — used to leave no trace it had been tried, so the next
 run chose the same match, died in the same place, and a scan that resumed
 perfectly never advanced past it. Recording the attempt first is what makes
@@ -245,7 +289,9 @@ barely wants a second core -- twelve buy 1.6x -- so on a machine that is honest 
 budget *is* the core count and nothing changes.
 
 **Hardware dominates everything.** One match costs ~4.7s on a 12-core laptop and ~34s on
-the 1/8 OCPU box. Before concluding that something got slower, check which machine the
+the 1/8 OCPU box. Per frame, which is the cost that decides a scan: 2.22s on this
+laptop, **1.82s on a Fly `shared-cpu-1x` Machine** and 13.2s on Oracle's micro. The
+Machine is a one-core laptop; the micro is a tenth of one. Before concluding that something got slower, check which machine the
 two numbers came from. Two separate wrong diagnoses in this repository's history were
 really just this.
 
@@ -256,8 +302,10 @@ estimated: 1,024 frames, 114 of which were watched candidates at 8.98 frames eac
 inside a single candidate, 1.14 watched candidates to a match that watches anything and
 only one match in 4.3 watches at all. Two consequences worth having in hand before
 optimising. A hundred-match scan is about 216 frames, which at the measured per-frame
-cost is 261s on a twelve-core laptop and about 25 minutes on the micro -- the micro
-cannot meet the five-minute budget whatever is done to the request count. And there is
+cost is 261s on a twelve-core laptop and about 25 minutes on Oracle's micro, which
+cannot meet the five-minute budget whatever is done to the request count. On Fly,
+where the budget is the Machine's own 300 seconds, OPEN.md section 8 puts a cold
+hundred at 420-470s - over, but by one window rather than by five. And there is
 almost never a second candidate to read beside the first, so concurrency has to come
 from inside one candidate's ten frames or not at all.
 
@@ -351,7 +399,8 @@ and a full re-scan of matches already in the database spends quota and minutes t
 arrive at the answer already on disk. The database is there for exactly this; if the
 persistence it needs does not exist, build it.
 
-**Test locally.** The deployed box has 952 MB of RAM and an eighth of an OCPU. Run
+**Test locally.** The Fly Machine is `shared-cpu-1x` with 1 GB and a 300-second life;
+the Oracle fallback has 952 MB of RAM and an eighth of an OCPU. Run
 experiments on this machine, where neither memory nor disk nor CPU is the thing being
 measured.
 
